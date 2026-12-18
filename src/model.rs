@@ -1,0 +1,436 @@
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use uuid::Uuid;
+
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const MIN_PANE_WIDTH: i32 = 172;
+pub const MIN_PANE_HEIGHT: i32 = 112;
+pub const MAX_PANE_WIDTH: i32 = 2400;
+pub const MAX_PANE_HEIGHT: i32 = 1600;
+pub const HEADER_HEIGHT_DIP: f32 = 38.0;
+pub const SNAP_GRID_PX: i32 = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    #[default]
+    ObsidianGlass,
+    FrostLight,
+    MicaAdaptive,
+    PaperMatte,
+}
+
+impl ThemePreset {
+    pub const ALL: [Self; 4] = [
+        Self::ObsidianGlass,
+        Self::FrostLight,
+        Self::MicaAdaptive,
+        Self::PaperMatte,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::ObsidianGlass => "Obsidian Glass",
+            Self::FrostLight => "Frost Light",
+            Self::MicaAdaptive => "Mica Adaptive",
+            Self::PaperMatte => "Paper Matte",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccentTint {
+    Slate,
+    #[default]
+    Glacier,
+    Amber,
+    Sage,
+    Rose,
+    Indigo,
+}
+
+impl AccentTint {
+    pub const ALL: [Self; 6] = [
+        Self::Slate,
+        Self::Glacier,
+        Self::Amber,
+        Self::Sage,
+        Self::Rose,
+        Self::Indigo,
+    ];
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Slate => "Slate",
+            Self::Glacier => "Glacier",
+            Self::Amber => "Amber",
+            Self::Sage => "Sage",
+            Self::Rose => "Rose",
+            Self::Indigo => "Indigo",
+        }
+    }
+
+    pub fn rgb(self) -> (f32, f32, f32) {
+        match self {
+            Self::Slate => (0.58, 0.64, 0.72),
+            Self::Glacier => (0.37, 0.65, 0.98),
+            Self::Amber => (0.93, 0.68, 0.34),
+            Self::Sage => (0.38, 0.76, 0.58),
+            Self::Rose => (0.89, 0.45, 0.56),
+            Self::Indigo => (0.53, 0.54, 0.95),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IconSizePreset {
+    Compact,
+    #[default]
+    Standard,
+    Large,
+}
+
+impl IconSizePreset {
+    pub fn icon_dip(self) -> f32 {
+        match self {
+            Self::Compact => 32.0,
+            Self::Standard => 40.0,
+            Self::Large => 48.0,
+        }
+    }
+
+    pub fn cell_width_dip(self) -> f32 {
+        match self {
+            Self::Compact => 74.0,
+            Self::Standard => 84.0,
+            Self::Large => 96.0,
+        }
+    }
+
+    pub fn cell_height_dip(self) -> f32 {
+        match self {
+            Self::Compact => 76.0,
+            Self::Standard => 88.0,
+            Self::Large => 100.0,
+        }
+    }
+
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Compact => "Compact (32px)",
+            Self::Standard => "Standard (40px)",
+            Self::Large => "Large (48px)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneKind {
+    /// Non-destructive virtual group referencing Desktop or arbitrary file paths.
+    VirtualGroup,
+    /// Live mirror of a real directory on disk.
+    FolderPortal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortOrder {
+    Manual,
+    NameAsc,
+    #[default]
+    KindThenName,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaneItem {
+    pub display_name: String,
+    pub path: String,
+    pub is_dir: bool,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaneModel {
+    pub id: String,
+    pub title: String,
+    pub kind: PaneKind,
+    /// Only populated when `kind == PaneKind::FolderPortal`.
+    #[serde(default)]
+    pub portal_path: Option<String>,
+    /// Virtual group item paths (and cached runtime entries for Folder Portals).
+    #[serde(default)]
+    pub items: Vec<PaneItem>,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    #[serde(default)]
+    pub page: usize,
+    #[serde(default)]
+    pub rolled_up: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub accent: AccentTint,
+    #[serde(default)]
+    pub sort_order: SortOrder,
+}
+
+impl PaneModel {
+    pub fn new_virtual(title: impl Into<String>, x: i32, y: i32, width: i32, height: i32) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            title: title.into(),
+            kind: PaneKind::VirtualGroup,
+            portal_path: None,
+            items: Vec::new(),
+            x,
+            y,
+            width: width.clamp(MIN_PANE_WIDTH, MAX_PANE_WIDTH),
+            height: height.clamp(MIN_PANE_HEIGHT, MAX_PANE_HEIGHT),
+            page: 0,
+            rolled_up: false,
+            locked: false,
+            accent: AccentTint::Glacier,
+            sort_order: SortOrder::KindThenName,
+        }
+    }
+
+    pub fn new_portal(
+        title: impl Into<String>,
+        portal_path: String,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            title: title.into(),
+            kind: PaneKind::FolderPortal,
+            portal_path: Some(portal_path),
+            items: Vec::new(),
+            x,
+            y,
+            width: width.clamp(MIN_PANE_WIDTH, MAX_PANE_WIDTH),
+            height: height.clamp(MIN_PANE_HEIGHT, MAX_PANE_HEIGHT),
+            page: 0,
+            rolled_up: false,
+            locked: false,
+            accent: AccentTint::Amber,
+            sort_order: SortOrder::KindThenName,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AutoSortRule {
+    pub id: String,
+    pub name: String,
+    /// Lowercase extensions without leading dot (e.g. `["lnk", "url", "exe"]`), or `["*folder*"]` for directories.
+    pub extensions: Vec<String>,
+    pub target_pane_title: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaneBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub rolled_up: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LayoutSnapshot {
+    pub name: String,
+    pub monitor_signature: String,
+    pub created_unix: u64,
+    pub bounds: HashMap<String, PaneBounds>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppearanceSettings {
+    #[serde(default)]
+    pub theme: ThemePreset,
+    /// Glass surface tint opacity (0.15 .. 0.92).
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub icon_size: IconSizePreset,
+    #[serde(default = "default_true")]
+    pub show_item_counts: bool,
+    #[serde(default = "default_true")]
+    pub smooth_animations: bool,
+    #[serde(default = "default_true")]
+    pub snap_to_grid: bool,
+    #[serde(default = "default_true")]
+    pub roll_up_on_hover: bool,
+}
+
+impl Default for AppearanceSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemePreset::ObsidianGlass,
+            opacity: default_opacity(),
+            icon_size: IconSizePreset::Standard,
+            show_item_counts: true,
+            smooth_animations: true,
+            snap_to_grid: true,
+            roll_up_on_hover: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BehaviorSettings {
+    #[serde(default)]
+    pub hide_native_desktop_icons: bool,
+    #[serde(default = "default_true")]
+    pub double_click_desktop_quick_hide: bool,
+    #[serde(default = "default_true")]
+    pub auto_import_desktop: bool,
+    #[serde(default = "default_true")]
+    pub auto_sort_new_desktop_files: bool,
+    #[serde(default)]
+    pub start_with_windows: bool,
+}
+
+impl Default for BehaviorSettings {
+    fn default() -> Self {
+        Self {
+            hide_native_desktop_icons: false,
+            double_click_desktop_quick_hide: true,
+            auto_import_desktop: true,
+            auto_sort_new_desktop_files: true,
+            start_with_windows: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default = "default_pages")]
+    pub pages: Vec<String>,
+    #[serde(default)]
+    pub active_page: usize,
+    #[serde(default)]
+    pub panes_hidden: bool,
+    #[serde(default)]
+    pub appearance: AppearanceSettings,
+    #[serde(default)]
+    pub behavior: BehaviorSettings,
+    #[serde(default)]
+    pub panes: Vec<PaneModel>,
+    #[serde(default = "default_rules")]
+    pub rules: Vec<AutoSortRule>,
+    #[serde(default)]
+    pub snapshots: Vec<LayoutSnapshot>,
+    #[serde(default)]
+    pub first_run_completed: bool,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            pages: default_pages(),
+            active_page: 0,
+            panes_hidden: false,
+            appearance: AppearanceSettings::default(),
+            behavior: BehaviorSettings::default(),
+            panes: Vec::new(),
+            rules: default_rules(),
+            snapshots: Vec::new(),
+            first_run_completed: false,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_opacity() -> f32 {
+    0.72
+}
+
+fn default_schema_version() -> u32 {
+    CONFIG_SCHEMA_VERSION
+}
+
+fn default_pages() -> Vec<String> {
+    vec!["Main".to_string(), "Work".to_string(), "Focus".to_string()]
+}
+
+pub fn default_rules() -> Vec<AutoSortRule> {
+    vec![
+        AutoSortRule {
+            id: "rule-apps".to_string(),
+            name: "Applications & Shortcuts".to_string(),
+            extensions: vec![
+                "lnk".into(),
+                "url".into(),
+                "exe".into(),
+                "appref-ms".into(),
+                "msi".into(),
+            ],
+            target_pane_title: "Apps".to_string(),
+            enabled: true,
+        },
+        AutoSortRule {
+            id: "rule-folders".to_string(),
+            name: "Folders".to_string(),
+            extensions: vec!["*folder*".into()],
+            target_pane_title: "Folders".to_string(),
+            enabled: true,
+        },
+        AutoSortRule {
+            id: "rule-docs".to_string(),
+            name: "Documents & Notes".to_string(),
+            extensions: vec![
+                "pdf".into(),
+                "doc".into(),
+                "docx".into(),
+                "xls".into(),
+                "xlsx".into(),
+                "ppt".into(),
+                "pptx".into(),
+                "txt".into(),
+                "md".into(),
+                "csv".into(),
+                "json".into(),
+            ],
+            target_pane_title: "Documents".to_string(),
+            enabled: true,
+        },
+        AutoSortRule {
+            id: "rule-media".to_string(),
+            name: "Images & Media".to_string(),
+            extensions: vec![
+                "png".into(),
+                "jpg".into(),
+                "jpeg".into(),
+                "webp".into(),
+                "gif".into(),
+                "svg".into(),
+                "mp4".into(),
+                "mkv".into(),
+                "mov".into(),
+                "mp3".into(),
+                "wav".into(),
+                "flac".into(),
+            ],
+            target_pane_title: "Media".to_string(),
+            enabled: true,
+        },
+    ]
+}

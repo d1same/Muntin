@@ -1,0 +1,86 @@
+# Builds a Microsoft Store-ready MSIX package using the installed Windows 10/11 SDK makeappx.exe.
+# Compiles Muntin with `--no-default-features` so standalone self-update code is stripped at compile time.
+param(
+    [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')]
+    [string]$Version = "1.0.0.0",
+
+    [ValidatePattern('^CN=[A-Za-z0-9._\- ]{1,128}$')]
+    [string]$Publisher = "CN=MuntinPublisher",
+
+    [ValidatePattern('^[A-Za-z0-9_\-]{1,64}$')]
+    [string]$OutDir = "dist",
+
+    [switch]$AllowUnsignedDev
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+if ($Publisher -eq "CN=MuntinPublisher" -and -not $AllowUnsignedDev) {
+    throw "Refusing to package release with placeholder Publisher 'CN=MuntinPublisher'. Pass your Partner Center Publisher CN or -AllowUnsignedDev for local testing."
+}
+
+$root = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
+Push-Location -LiteralPath $root
+try {
+    # Always build a fresh Store MSIX binary with locked deps and standalone updater stripped at compile time
+    Write-Host "Building Store-compliant release binary (--locked --no-default-features)..."
+    cargo build --release --locked --no-default-features
+    if ($LASTEXITCODE -ne 0) { throw "cargo build --release --locked --no-default-features failed" }
+
+    $exePath = Join-Path $root "target\release\muntin.exe"
+    if (-not (Test-Path -LiteralPath $exePath)) {
+        throw "Expected release binary not found at $exePath"
+    }
+
+    $sdkRoot = "C:\Program Files (x86)\Windows Kits\10\bin"
+    $makeappx = Get-ChildItem -LiteralPath $sdkRoot -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+        Sort-Object { [version]$_.Name } -Descending |
+        ForEach-Object { Join-Path $_.FullName "x64\makeappx.exe" } |
+        Where-Object { Test-Path -LiteralPath $_ } |
+        Select-Object -First 1
+
+    if (-not $makeappx) {
+        throw "Windows SDK makeappx.exe (x64) not found under $sdkRoot"
+    }
+
+    $outRoot = [System.IO.Path]::GetFullPath((Join-Path $root $OutDir))
+    if (-not $outRoot.StartsWith($root + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "Output directory escapes repository root: $outRoot"
+    }
+
+    $staging = Join-Path $outRoot "msix-staging"
+    if (Test-Path -LiteralPath $staging) {
+        Remove-Item -LiteralPath $staging -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force -Path (Join-Path $staging "Assets") | Out-Null
+
+    Copy-Item -LiteralPath $exePath -Destination (Join-Path $staging "muntin.exe")
+    Get-ChildItem -LiteralPath (Join-Path $root "assets\store") -Filter "*.png" | ForEach-Object {
+        Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $staging "Assets\$($_.Name)")
+    }
+
+    # Mutate AppxManifest.xml via XML DOM (prevents XML attribute injection)
+    [xml]$doc = Get-Content -LiteralPath (Join-Path $root "packaging\msix\AppxManifest.xml") -Raw
+    $doc.Package.Identity.SetAttribute("Version", $Version)
+    $doc.Package.Identity.SetAttribute("Publisher", $Publisher)
+    $doc.Save((Join-Path $staging "AppxManifest.xml"))
+
+    $msixOut = Join-Path $outRoot "Muntin-$Version-x64.msix"
+    if (Test-Path -LiteralPath $msixOut) {
+        Remove-Item -LiteralPath $msixOut -Force
+    }
+
+    & $makeappx pack /d $staging /p $msixOut /o
+    if ($LASTEXITCODE -ne 0) { throw "makeappx pack failed with exit code $LASTEXITCODE" }
+
+    $msixHash = (Get-FileHash -LiteralPath $msixOut -Algorithm SHA256).Hash.ToLowerInvariant()
+    $sumsPath = Join-Path $outRoot "SHA256SUMS.txt"
+    "$msixHash  $(Split-Path -Leaf $msixOut)" | Set-Content -LiteralPath $sumsPath -Encoding ASCII
+
+    Write-Host "Built Store MSIX: $msixOut"
+    Write-Host "Generated checksums: $sumsPath"
+} finally {
+    Pop-Location
+}

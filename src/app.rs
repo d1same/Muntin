@@ -1,0 +1,1294 @@
+//! Central application controller for Muntin.
+//! Event-driven architecture (zero polling timers at rest): every action, file watcher event,
+//! hotkey, tray menu command, and async update check wakes the controller via Win32 messages.
+
+use crate::config::{ConfigStore, MAX_ITEMS_PER_PANE};
+use crate::desktop::{
+    are_native_desktop_icons_visible, collect_diagnostics, is_desktop_shell_hwnd,
+    monitor_topology_signature, pick_file_dialog, pick_folder_dialog, primary_work_area,
+    safe_open_item, safe_open_store_updates_url, safe_reveal_in_explorer, safe_show_properties,
+    set_native_desktop_icons_visible, to_wide, trim_working_set,
+};
+use crate::error::Result;
+use crate::icon_cache::IconCache;
+use crate::installer::set_start_with_windows;
+use crate::model::{
+    AccentTint, AppConfig, LayoutSnapshot, PaneBounds, PaneItem, PaneKind, PaneModel,
+    MAX_PANE_HEIGHT, MAX_PANE_WIDTH, MIN_PANE_HEIGHT, MIN_PANE_WIDTH,
+};
+use crate::pane_window::{PaneAction, PaneWindow, SnapBoundsFn};
+use crate::renderer::GraphicsContext;
+use crate::rules::{
+    build_starter_panes, desktop_directories, friendly_display_name, has_reparse_ancestor,
+    is_reparse_point, is_safe_user_path, refresh_portal_pane, route_new_desktop_items,
+    scan_directory_items, snap_pane_position, sort_items,
+};
+use crate::search_overlay::SearchOverlay;
+use crate::settings_window::{SettingsEvent, SettingsWindow};
+use crate::tray::{
+    TrayIcon, TRAY_CMD_CHECK_UPDATES, TRAY_CMD_NEW_PANE, TRAY_CMD_NEW_PORTAL,
+    TRAY_CMD_PAGE_BASE, TRAY_CMD_PEEK, TRAY_CMD_QUIT, TRAY_CMD_REIMPORT_DESKTOP,
+    TRAY_CMD_RESTORE_SNAPSHOT, TRAY_CMD_SAVE_SNAPSHOT, TRAY_CMD_SEARCH, TRAY_CMD_SETTINGS,
+    TRAY_CMD_TOGGLE_HIDE_PANES, TRAY_CMD_TOGGLE_NATIVE_ICONS, WM_TRAY_CALLBACK,
+};
+use crate::updater::{
+    check_for_updates, download_verify_and_launch_update, is_store_managed_updates,
+    UpdateCheckOutcome, UpdateInfo,
+};
+use crate::watcher::{DirectoryWatcherPool, WatchEvent};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs::{self, File, OpenOptions};
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Once;
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetDoubleClickTime, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+    MOD_NOREPEAT, VK_LEFT, VK_RIGHT, VK_SPACE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetWindowLongPtrW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint,
+    GWLP_USERDATA, HC_ACTION, HHOOK, HMENU, MSG, MSLLHOOKSTRUCT, WH_MOUSE_LL, WM_APP,
+    WM_DISPLAYCHANGE, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_RBUTTONUP, WNDCLASSEXW,
+    WINDOW_EX_STYLE, WINDOW_STYLE,
+};
+
+const CONTROLLER_CLASS: &str = "MuntinControllerHiddenWindow";
+const WAKEUP_MSG_NAME: &str = "Muntin_SingleInstance_Wakeup_v1";
+
+const WM_APP_DRAIN: u32 = WM_APP + 20;
+const WM_APP_WATCH: u32 = WM_APP + 21;
+const WM_APP_UPDATE_RESULT: u32 = WM_APP + 22;
+const WM_APP_DESKTOP_DBLCLICK: u32 = WM_APP + 23;
+
+const HK_PEEK: i32 = 1;
+const HK_SEARCH: i32 = 2;
+const HK_QUICK_HIDE: i32 = 3;
+const HK_PAGE_PREV: i32 = 4;
+const HK_PAGE_NEXT: i32 = 5;
+
+const PRESET_TITLES: &[&str] = &[
+    "Apps",
+    "Workspace",
+    "Documents",
+    "Folders",
+    "Media",
+    "Tools",
+    "Quick Access",
+    "Archive",
+];
+
+const MAX_PORTAL_DROP_COPY_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB safety cap per dropped file
+
+static CONTROLLER_HWND_GLOBAL: AtomicIsize = AtomicIsize::new(0);
+static APP_MSG_TOKEN: AtomicUsize = AtomicUsize::new(0);
+static LAST_DESKTOP_CLICK_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_DESKTOP_CLICK_XY: AtomicU64 = AtomicU64::new(0);
+
+fn init_app_msg_token() -> usize {
+    let token = (Uuid::new_v4().as_u128() as usize) | 1;
+    APP_MSG_TOKEN.store(token, Ordering::SeqCst);
+    token
+}
+
+fn app_msg_token() -> usize {
+    APP_MSG_TOKEN.load(Ordering::Relaxed)
+}
+
+pub fn wakeup_message_id() -> u32 {
+    let w = to_wide(WAKEUP_MSG_NAME);
+    unsafe { RegisterWindowMessageW(PCWSTR(w.as_ptr())) }
+}
+
+pub struct MuntinApp {
+    controller_hwnd: HWND,
+    state_ptr: *mut AppState,
+}
+
+enum UpdateThreadMsg {
+    Status(String),
+    #[cfg(feature = "standalone-updater")]
+    Available(UpdateInfo),
+    StagedReady,
+}
+
+struct AppState {
+    controller_hwnd: HWND,
+    wakeup_msg: u32,
+    store: ConfigStore,
+    cfg: AppConfig,
+    gfx: Rc<GraphicsContext>,
+    icon_cache: Rc<RefCell<IconCache>>,
+    pane_actions: Rc<RefCell<Vec<PaneAction>>>,
+    settings_events: Rc<RefCell<Vec<SettingsEvent>>>,
+    panes: HashMap<String, PaneWindow>,
+    tray: Option<TrayIcon>,
+    search: SearchOverlay,
+    settings: SettingsWindow,
+    watchers: DirectoryWatcherPool,
+    watch_tx: Sender<WatchEvent>,
+    watch_rx: Receiver<WatchEvent>,
+    update_rx: Receiver<UpdateThreadMsg>,
+    update_tx: Sender<UpdateThreadMsg>,
+    pending_update: Option<UpdateInfo>,
+    peek_active: bool,
+    mouse_hook: Option<HHOOK>,
+    last_monitor_sig: String,
+    dirty_config: bool,
+}
+
+impl MuntinApp {
+    pub fn start(store: ConfigStore, headless_smoke: bool) -> Result<Self> {
+        register_controller_class()?;
+
+        let mut cfg = store.load().unwrap_or_default();
+        if !cfg.first_run_completed && cfg.panes.is_empty() {
+            let (wx, wy, ww, wh) = primary_work_area();
+            cfg.panes = build_starter_panes(&cfg, wx, wy, ww, wh);
+            cfg.first_run_completed = true;
+            let _ = store.save(&cfg);
+        } else {
+            for pane in &mut cfg.panes {
+                if pane.kind == PaneKind::FolderPortal {
+                    refresh_portal_pane(pane);
+                }
+            }
+        }
+
+        let gfx = Rc::new(GraphicsContext::new()?);
+        let icon_cache = Rc::new(RefCell::new(IconCache::new()));
+        let pane_actions = Rc::new(RefCell::new(Vec::new()));
+        let settings_events = Rc::new(RefCell::new(Vec::new()));
+
+        let cls = to_wide(CONTROLLER_CLASS);
+        let title = to_wide("Muntin Controller");
+        let controller_hwnd = unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(cls.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                HWND::default(),
+                HMENU::default(),
+                hinst,
+                None,
+            )?
+        };
+
+        CONTROLLER_HWND_GLOBAL.store(controller_hwnd.0 as isize, Ordering::SeqCst);
+        let _ = init_app_msg_token();
+
+        let tray = if headless_smoke {
+            None
+        } else {
+            Some(TrayIcon::new(controller_hwnd)?)
+        };
+        let search = SearchOverlay::create(Rc::clone(&gfx), &cfg)?;
+        let settings = SettingsWindow::create(Rc::clone(&gfx), &cfg, Rc::clone(&settings_events))?;
+
+        let (watch_tx, watch_rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
+
+        let state = Box::new(AppState {
+            controller_hwnd,
+            wakeup_msg: wakeup_message_id(),
+            store,
+            cfg,
+            gfx,
+            icon_cache,
+            pane_actions,
+            settings_events,
+            panes: HashMap::new(),
+            tray,
+            search,
+            settings,
+            watchers: DirectoryWatcherPool::new(),
+            watch_tx,
+            watch_rx,
+            update_rx,
+            update_tx,
+            pending_update: None,
+            peek_active: false,
+            mouse_hook: None,
+            last_monitor_sig: monitor_topology_signature(),
+            dirty_config: false,
+        });
+        let state_ptr = Box::into_raw(state);
+
+        unsafe {
+            SetWindowLongPtrW(controller_hwnd, GWLP_USERDATA, state_ptr as isize);
+            let st = &mut *state_ptr;
+            rebuild_all_panes(st);
+            if !headless_smoke {
+                register_hotkeys(controller_hwnd);
+                sync_mouse_hook(st);
+                rebuild_watchers(st);
+                if st.cfg.behavior.hide_native_desktop_icons {
+                    let _ = set_native_desktop_icons_visible(false);
+                }
+            }
+        }
+
+        Ok(Self {
+            controller_hwnd,
+            state_ptr,
+        })
+    }
+
+    pub fn run_event_loop(&self) {
+        let mut msg = MSG::default();
+        unsafe {
+            while GetMessageW(&mut msg, HWND::default(), 0, 0).into() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                // Drain queued UI events immediately after dispatching any message (zero polling!)
+                let st = &mut *self.state_ptr;
+                drain_pending_actions(st);
+            }
+        }
+    }
+
+    /// Runs a deterministic live GUI + Direct2D render + hide/show + memory/handle hygiene verification.
+    pub fn run_smoke_verification(&self) -> Result<()> {
+        unsafe {
+            let st = &mut *self.state_ptr;
+
+            // Warmup pass: initialize Direct2D targets, DirectWrite fonts, and shell icon cache once
+            st.settings.show(&st.cfg, st.icon_cache.borrow().len());
+            pump_messages_briefly();
+            let after_warmup = collect_diagnostics();
+
+            // Exercise 10 full theme-switch + hide/show + Peek + repaint cycles to detect any monotonic leak
+            for cycle in 0..10 {
+                let theme = crate::model::ThemePreset::ALL[cycle % 4];
+                st.cfg.appearance.theme = theme;
+                for win in st.panes.values() {
+                    if let Some(model) = st.cfg.panes.iter().find(|p| p.id == win.pane_id()) {
+                        win.sync_model(model, &st.cfg.appearance);
+                    }
+                    win.set_visible(false);
+                    win.set_visible(true);
+                }
+                st.settings.refresh(&st.cfg, st.icon_cache.borrow().len());
+                pump_messages_briefly();
+            }
+
+            // Exercise Peek mode on & off
+            for win in st.panes.values() {
+                win.set_peek(true);
+            }
+            pump_messages_briefly();
+            for win in st.panes.values() {
+                win.set_peek(false);
+            }
+            pump_messages_briefly();
+
+            // Persist config cleanly
+            st.store.save(&st.cfg)?;
+            trim_working_set();
+            let after_cycles = collect_diagnostics();
+
+            let ram_mb = after_cycles.working_set_kb as f64 / 1024.0;
+            println!(
+                "SMOKE_OK panes={} ram_mb={:.2} gdi_warmup={} gdi_after_10_cycles={} user_warmup={} user_after_10_cycles={} cached_icons={}",
+                st.panes.len(),
+                ram_mb,
+                after_warmup.gdi_objects,
+                after_cycles.gdi_objects,
+                after_warmup.user_objects,
+                after_cycles.user_objects,
+                st.icon_cache.borrow().len()
+            );
+
+            // Zero monotonic GDI or USER handle growth allowed across 10 full render/theme/hide-show cycles
+            if after_cycles.gdi_objects > after_warmup.gdi_objects.saturating_add(4) {
+                return Err(crate::error::MuntinError::Validation(format!(
+                    "GDI handle leak across 10 cycles: {} -> {}",
+                    after_warmup.gdi_objects, after_cycles.gdi_objects
+                )));
+            }
+            if after_cycles.user_objects > after_warmup.user_objects.saturating_add(4) {
+                return Err(crate::error::MuntinError::Validation(format!(
+                    "USER handle leak across 10 cycles: {} -> {}",
+                    after_warmup.user_objects, after_cycles.user_objects
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MuntinApp {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.state_ptr.is_null() {
+                let st = &mut *self.state_ptr;
+                if let Some(hook) = st.mouse_hook.take() {
+                    let _ = UnhookWindowsHookEx(hook);
+                }
+                unregister_hotkeys(self.controller_hwnd);
+                st.watchers.stop_all();
+                if st.dirty_config {
+                    let _ = st.store.save(&st.cfg);
+                }
+                st.panes.clear();
+                SetWindowLongPtrW(self.controller_hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.controller_hwnd);
+                drop(Box::from_raw(self.state_ptr));
+                self.state_ptr = std::ptr::null_mut();
+            }
+            CONTROLLER_HWND_GLOBAL.store(0, Ordering::SeqCst);
+        }
+    }
+}
+
+fn register_controller_class() -> Result<()> {
+    static ONCE: Once = Once::new();
+    let mut err = None;
+    ONCE.call_once(|| {
+        let cls = to_wide(CONTROLLER_CLASS);
+        unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            let wc = WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(controller_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: PCWSTR(cls.as_ptr()),
+                ..Default::default()
+            };
+            if RegisterClassExW(&wc) == 0 {
+                err = Some(windows::core::Error::from_win32());
+            }
+        }
+    });
+    if let Some(e) = err {
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+unsafe fn pump_messages_briefly() {
+    use windows::Win32::UI::WindowsAndMessaging::{PeekMessageW, PM_REMOVE};
+    let mut msg = MSG::default();
+    for _ in 0..64 {
+        if PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        } else {
+            break;
+        }
+    }
+}
+
+unsafe fn register_hotkeys(hwnd: HWND) {
+    let mods = HOT_KEY_MODIFIERS(MOD_CONTROL.0 | MOD_ALT.0 | MOD_NOREPEAT.0);
+    let _ = RegisterHotKey(hwnd, HK_PEEK, mods, VK_SPACE.0 as u32);
+    let _ = RegisterHotKey(hwnd, HK_SEARCH, mods, b'F' as u32);
+    let _ = RegisterHotKey(hwnd, HK_QUICK_HIDE, mods, b'H' as u32);
+    let _ = RegisterHotKey(hwnd, HK_PAGE_PREV, mods, VK_LEFT.0 as u32);
+    let _ = RegisterHotKey(hwnd, HK_PAGE_NEXT, mods, VK_RIGHT.0 as u32);
+}
+
+unsafe fn unregister_hotkeys(hwnd: HWND) {
+    for id in [HK_PEEK, HK_SEARCH, HK_QUICK_HIDE, HK_PAGE_PREV, HK_PAGE_NEXT] {
+        let _ = UnregisterHotKey(hwnd, id);
+    }
+}
+
+unsafe fn sync_mouse_hook(st: &mut AppState) {
+    if st.cfg.behavior.double_click_desktop_quick_hide {
+        if st.mouse_hook.is_none() {
+            if let Ok(hook) = SetWindowsHookExW(WH_MOUSE_LL, Some(low_level_mouse_proc), None, 0) {
+                st.mouse_hook = Some(hook);
+            }
+        }
+    } else if let Some(hook) = st.mouse_hook.take() {
+        let _ = UnhookWindowsHookEx(hook);
+    }
+}
+
+/// Ultra-lightweight in-process low-level mouse hook (zero DLL injection).
+/// Only fires when the user enables "Double-click empty desktop to quick-hide Panes".
+unsafe extern "system" fn low_level_mouse_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code == HC_ACTION as i32
+        && wparam.0 as u32 == WM_LBUTTONDOWN
+        && lparam.0 != 0
+        && (lparam.0 as usize).is_multiple_of(std::mem::align_of::<MSLLHOOKSTRUCT>())
+    {
+        let ms = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+        let target = WindowFromPoint(POINT {
+            x: ms.pt.x,
+            y: ms.pt.y,
+        });
+        if is_desktop_shell_hwnd(target) {
+            let now = ms.time;
+            let prev_raw = LAST_DESKTOP_CLICK_MS.swap(now as u64 | (1u64 << 32), Ordering::Relaxed);
+            let had_prev = (prev_raw >> 32) != 0;
+            let prev_time = prev_raw as u32;
+            let packed_xy = ((ms.pt.x as u32 as u64) << 32) | (ms.pt.y as u32 as u64);
+            let prev_xy = LAST_DESKTOP_CLICK_XY.swap(packed_xy, Ordering::Relaxed);
+
+            let prev_x = (prev_xy >> 32) as u32 as i32;
+            let prev_y = (prev_xy & 0xFFFF_FFFF) as u32 as i32;
+            let dbl_ms = GetDoubleClickTime();
+            if had_prev
+                && now.wrapping_sub(prev_time) <= dbl_ms
+                && ms.pt.x.abs_diff(prev_x) <= 6
+                && ms.pt.y.abs_diff(prev_y) <= 6
+            {
+                LAST_DESKTOP_CLICK_MS.store(0, Ordering::Relaxed);
+                let ctrl = CONTROLLER_HWND_GLOBAL.load(Ordering::Relaxed);
+                if ctrl != 0 {
+                    let _ = PostMessageW(
+                        HWND(ctrl as *mut _),
+                        WM_APP_DESKTOP_DBLCLICK,
+                        WPARAM(app_msg_token()),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wparam, lparam)
+}
+
+unsafe fn rebuild_watchers(st: &mut AppState) {
+    st.watchers.stop_all();
+    let ctrl_raw = st.controller_hwnd.0 as usize;
+
+    let wrap_tx = |tx: Sender<WatchEvent>, ctrl: usize| -> Sender<WatchEvent> {
+        let (inner_tx, inner_rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("muntin-watch-notify".into())
+            .spawn(move || {
+                while let Ok(ev) = inner_rx.recv() {
+                    if tx.send(ev).is_err() {
+                        break;
+                    }
+                    let _ = PostMessageW(
+                        HWND(ctrl as *mut _),
+                        WM_APP_WATCH,
+                        WPARAM(app_msg_token()),
+                        LPARAM(0),
+                    );
+                }
+            })
+            .ok();
+        inner_tx
+    };
+
+    let notify_tx = wrap_tx(st.watch_tx.clone(), ctrl_raw);
+    for dir in desktop_directories() {
+        st.watchers
+            .watch(dir, WatchEvent::DesktopChanged, notify_tx.clone());
+    }
+    for pane in &st.cfg.panes {
+        if pane.kind == PaneKind::FolderPortal {
+            if let Some(ref path) = pane.portal_path {
+                st.watchers.watch(
+                    Path::new(path).to_path_buf(),
+                    WatchEvent::PortalChanged {
+                        pane_id: pane.id.clone(),
+                    },
+                    notify_tx.clone(),
+                );
+            }
+        }
+    }
+}
+
+unsafe fn rebuild_all_panes(st: &mut AppState) {
+    st.panes.clear();
+    let panes_snapshot = st.cfg.panes.clone();
+    let snap_shared = build_snap_closure(&st.cfg);
+
+    for pane in panes_snapshot {
+        if let Ok(win) = PaneWindow::create(
+            pane.clone(),
+            st.cfg.appearance.clone(),
+            Rc::clone(&st.gfx),
+            Rc::clone(&st.icon_cache),
+            Rc::clone(&st.pane_actions),
+            Rc::clone(&snap_shared),
+        ) {
+            let show = !st.cfg.panes_hidden && pane.page == st.cfg.active_page;
+            win.set_visible(show);
+            st.panes.insert(pane.id.clone(), win);
+        }
+    }
+}
+
+fn build_snap_closure(cfg: &AppConfig) -> SnapBoundsFn {
+    let enable_snap = cfg.appearance.snap_to_grid;
+    let sibling_list: Vec<(String, i32, i32, i32, i32)> = cfg
+        .panes
+        .iter()
+        .filter(|p| p.page == cfg.active_page)
+        .map(|p| (p.id.clone(), p.x, p.y, p.width, p.height))
+        .collect();
+    Rc::new(move |id, x, y, w, h| {
+        let sibs: Vec<(i32, i32, i32, i32)> = sibling_list
+            .iter()
+            .filter(|(sid, _, _, _, _)| sid != id)
+            .map(|(_, sx, sy, sw, sh)| (*sx, *sy, *sw, *sh))
+            .collect();
+        snap_pane_position(x, y, w, h, &sibs, primary_work_area(), enable_snap)
+    })
+}
+
+unsafe fn sync_pane_visibility(st: &mut AppState) {
+    for pane in &st.cfg.panes {
+        if let Some(win) = st.panes.get(&pane.id) {
+            let show = !st.cfg.panes_hidden && pane.page == st.cfg.active_page;
+            win.set_visible(show);
+            if show {
+                win.set_peek(st.peek_active);
+            }
+        }
+    }
+    if st.cfg.panes_hidden {
+        trim_working_set();
+    }
+}
+
+unsafe fn save_config_now(st: &mut AppState) {
+    st.dirty_config = false;
+    let _ = st.store.save(&st.cfg);
+    st.settings
+        .refresh(&st.cfg, st.icon_cache.borrow().len());
+}
+
+unsafe fn trigger_update_check(st: &mut AppState) {
+    if is_store_managed_updates() {
+        st.settings
+            .set_update_status("Opening Microsoft Store Updates...".to_string(), None);
+        let _ = safe_open_store_updates_url("ms-windows-store://downloadsandupdates");
+        return;
+    }
+
+    st.pending_update = None;
+    st.settings
+        .set_update_status("Checking GitHub Releases securely over TLS...".to_string(), None);
+    let tx = st.update_tx.clone();
+    let ctrl_raw = st.controller_hwnd.0 as usize;
+
+    let _ = std::thread::Builder::new()
+        .name("muntin-updater".into())
+        .spawn(move || {
+            let msg = match check_for_updates() {
+                Ok(UpdateCheckOutcome::StoreManaged) => {
+                    UpdateThreadMsg::Status("Managed automatically by Microsoft Store.".to_string())
+                }
+                #[cfg(feature = "standalone-updater")]
+                Ok(UpdateCheckOutcome::UpToDate { current }) => {
+                    UpdateThreadMsg::Status(format!("You are up to date (v{current})."))
+                }
+                #[cfg(feature = "standalone-updater")]
+                Ok(UpdateCheckOutcome::Available(info)) => UpdateThreadMsg::Available(info),
+                Err(e) => UpdateThreadMsg::Status(format!("Update check: {e}")),
+            };
+            let _ = tx.send(msg);
+            let _ = PostMessageW(
+                HWND(ctrl_raw as *mut _),
+                WM_APP_UPDATE_RESULT,
+                WPARAM(app_msg_token()),
+                LPARAM(0),
+            );
+        });
+}
+
+unsafe fn trigger_install_pending_update(st: &mut AppState) {
+    if is_store_managed_updates() {
+        return;
+    }
+    let Some(info) = st.pending_update.clone() else {
+        return;
+    };
+    st.settings.set_update_status(
+        format!(
+            "Downloading v{} and verifying SHA-256 + pinned publisher...",
+            info.latest_version
+        ),
+        None,
+    );
+    let data_dir = st.store.data_dir().to_path_buf();
+    let tx = st.update_tx.clone();
+    let ctrl_raw = st.controller_hwnd.0 as usize;
+
+    let _ = std::thread::Builder::new()
+        .name("muntin-updater-install".into())
+        .spawn(move || {
+            let msg = match download_verify_and_launch_update(&info, &data_dir) {
+                Ok(_) => UpdateThreadMsg::StagedReady,
+                Err(e) => UpdateThreadMsg::Status(format!("Update verification blocked: {e}")),
+            };
+            let _ = tx.send(msg);
+            let _ = PostMessageW(
+                HWND(ctrl_raw as *mut _),
+                WM_APP_UPDATE_RESULT,
+                WPARAM(app_msg_token()),
+                LPARAM(0),
+            );
+        });
+}
+
+unsafe fn save_snapshot(st: &mut AppState, name: String) {
+    let sig = monitor_topology_signature();
+    let mut bounds = HashMap::new();
+    for pane in &st.cfg.panes {
+        bounds.insert(
+            pane.id.clone(),
+            PaneBounds {
+                x: pane.x,
+                y: pane.y,
+                width: pane.width,
+                height: pane.height,
+                rolled_up: pane.rolled_up,
+            },
+        );
+    }
+    let created_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    st.cfg.snapshots.retain(|s| s.name != name);
+    st.cfg.snapshots.push(LayoutSnapshot {
+        name,
+        monitor_signature: sig,
+        created_unix,
+        bounds,
+    });
+    save_config_now(st);
+}
+
+unsafe fn restore_snapshot_by_sig_or_latest(st: &mut AppState, sig: Option<&str>) {
+    let snap = if let Some(target_sig) = sig {
+        st.cfg
+            .snapshots
+            .iter()
+            .rev()
+            .find(|s| s.monitor_signature == target_sig)
+            .cloned()
+    } else {
+        st.cfg.snapshots.last().cloned()
+    };
+
+    let Some(snap) = snap else {
+        return;
+    };
+
+    for pane in &mut st.cfg.panes {
+        if let Some(b) = snap.bounds.get(&pane.id) {
+            pane.x = b.x.clamp(-16384, 16384);
+            pane.y = b.y.clamp(-16384, 16384);
+            pane.width = b.width.clamp(MIN_PANE_WIDTH, MAX_PANE_WIDTH);
+            pane.height = b.height.clamp(MIN_PANE_HEIGHT, MAX_PANE_HEIGHT);
+            pane.rolled_up = b.rolled_up;
+            if let Some(win) = st.panes.get(&pane.id) {
+                win.sync_model(pane, &st.cfg.appearance);
+            }
+        }
+    }
+    save_config_now(st);
+}
+
+unsafe fn create_new_pane(st: &mut AppState) {
+    let (wx, wy, _, _) = primary_work_area();
+    let offset = (st.cfg.panes.len() as i32 % 6) * 28;
+    let mut pane = PaneModel::new_virtual(
+        format!("Pane {}", st.cfg.panes.len() + 1),
+        wx + 48 + offset,
+        wy + 48 + offset,
+        348,
+        252,
+    );
+    pane.page = st.cfg.active_page;
+    pane.accent = AccentTint::ALL[st.cfg.panes.len() % AccentTint::ALL.len()];
+    let id = pane.id.clone();
+    st.cfg.panes.push(pane.clone());
+    let snap = build_snap_closure(&st.cfg);
+    if let Ok(win) = PaneWindow::create(
+        pane,
+        st.cfg.appearance.clone(),
+        Rc::clone(&st.gfx),
+        Rc::clone(&st.icon_cache),
+        Rc::clone(&st.pane_actions),
+        snap,
+    ) {
+        st.panes.insert(id, win);
+    }
+    st.cfg.panes_hidden = false;
+    sync_pane_visibility(st);
+    save_config_now(st);
+}
+
+unsafe fn create_new_folder_portal(st: &mut AppState) {
+    let Some(folder) = pick_folder_dialog(st.controller_hwnd, "Choose a folder for your live Portal") else {
+        return;
+    };
+    let title = friendly_display_name(Path::new(&folder));
+    let (wx, wy, _, _) = primary_work_area();
+    let offset = (st.cfg.panes.len() as i32 % 6) * 28;
+    let mut pane = PaneModel::new_portal(
+        title,
+        folder.clone(),
+        wx + 72 + offset,
+        wy + 72 + offset,
+        372,
+        276,
+    );
+    pane.page = st.cfg.active_page;
+    pane.items = scan_directory_items(Path::new(&folder), 256);
+    let id = pane.id.clone();
+    st.cfg.panes.push(pane.clone());
+    let snap = build_snap_closure(&st.cfg);
+    if let Ok(win) = PaneWindow::create(
+        pane,
+        st.cfg.appearance.clone(),
+        Rc::clone(&st.gfx),
+        Rc::clone(&st.icon_cache),
+        Rc::clone(&st.pane_actions),
+        snap,
+    ) {
+        st.panes.insert(id, win);
+    }
+    st.cfg.panes_hidden = false;
+    sync_pane_visibility(st);
+    rebuild_watchers(st);
+    save_config_now(st);
+}
+
+unsafe fn drain_pending_actions(st: &mut AppState) {
+    let actions: Vec<PaneAction> = st.pane_actions.borrow_mut().drain(..).collect();
+    let mut changed = false;
+
+    for action in actions {
+        match action {
+            PaneAction::OpenItem { path } => {
+                if st.peek_active {
+                    st.peek_active = false;
+                    sync_pane_visibility(st);
+                }
+                let _ = safe_open_item(&path);
+            }
+            PaneAction::RevealItem { path } => {
+                let _ = safe_reveal_in_explorer(&path);
+            }
+            PaneAction::ShowProperties { path } => {
+                let _ = safe_show_properties(&path);
+            }
+            PaneAction::TogglePinItem { pane_id, path } => {
+                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                    if let Some(item) = pane
+                        .items
+                        .iter_mut()
+                        .find(|i| i.path.eq_ignore_ascii_case(&path))
+                    {
+                        item.pinned = !item.pinned;
+                    }
+                    sort_items(&mut pane.items, pane.sort_order);
+                    if let Some(win) = st.panes.get(&pane_id) {
+                        win.sync_model(pane, &st.cfg.appearance);
+                    }
+                    changed = true;
+                }
+            }
+            PaneAction::RemoveItem { pane_id, path } => {
+                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                    if pane.kind == PaneKind::VirtualGroup {
+                        pane.items.retain(|i| !i.path.eq_ignore_ascii_case(&path));
+                        if let Some(win) = st.panes.get(&pane_id) {
+                            win.sync_model(pane, &st.cfg.appearance);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            PaneAction::FilesDropped { pane_id, paths } => {
+                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                    if pane.kind == PaneKind::VirtualGroup {
+                        for p in paths {
+                            if pane.items.len() >= MAX_ITEMS_PER_PANE {
+                                break;
+                            }
+                            if !is_safe_user_path(&p) || has_reparse_ancestor(Path::new(&p)) {
+                                continue;
+                            }
+                            if pane.items.iter().any(|i| i.path.eq_ignore_ascii_case(&p)) {
+                                continue;
+                            }
+                            let path_obj = Path::new(&p);
+                            let display_name = friendly_display_name(path_obj);
+                            let is_dir = path_obj.is_dir();
+                            pane.items.push(PaneItem {
+                                display_name,
+                                path: p,
+                                is_dir,
+                                pinned: false,
+                            });
+                        }
+                        sort_items(&mut pane.items, pane.sort_order);
+                        if let Some(win) = st.panes.get(&pane_id) {
+                            win.sync_model(pane, &st.cfg.appearance);
+                        }
+                        changed = true;
+                    } else if let Some(ref portal_dir) = pane.portal_path {
+                        let portal_p = Path::new(portal_dir);
+                        if is_safe_user_path(portal_dir) && !has_reparse_ancestor(portal_p) {
+                            for src in paths {
+                                let _ = safe_copy_dropped_file_into_portal(&src, portal_p);
+                            }
+                        }
+                        refresh_portal_pane(pane);
+                        if let Some(win) = st.panes.get(&pane_id) {
+                            win.sync_model(pane, &st.cfg.appearance);
+                        }
+                    }
+                }
+            }
+            PaneAction::MovedOrResized {
+                pane_id,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                    pane.x = x;
+                    pane.y = y;
+                    pane.width = width;
+                    pane.height = height;
+                    changed = true;
+                }
+            }
+            PaneAction::ToggleRollUp { pane_id } => {
+                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                    pane.rolled_up = !pane.rolled_up;
+                    if let Some(win) = st.panes.get(&pane_id) {
+                        win.sync_model(pane, &st.cfg.appearance);
+                    }
+                    changed = true;
+                }
+            }
+            PaneAction::ToggleLock { pane_id } => {
+                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                    pane.locked = !pane.locked;
+                    if let Some(win) = st.panes.get(&pane_id) {
+                        win.sync_model(pane, &st.cfg.appearance);
+                    }
+                    changed = true;
+                }
+            }
+            PaneAction::SetAccent { pane_id, accent } => {
+                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                    pane.accent = accent;
+                    if let Some(win) = st.panes.get(&pane_id) {
+                        win.sync_model(pane, &st.cfg.appearance);
+                    }
+                    changed = true;
+                }
+            }
+            PaneAction::SetSortOrder { pane_id, order } => {
+                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                    pane.sort_order = order;
+                    sort_items(&mut pane.items, order);
+                    if let Some(win) = st.panes.get(&pane_id) {
+                        win.sync_model(pane, &st.cfg.appearance);
+                    }
+                    changed = true;
+                }
+            }
+            PaneAction::RequestAddFiles { pane_id } => {
+                if let Some(path) = pick_file_dialog(st.controller_hwnd, "Add file or shortcut to Pane") {
+                    st.pane_actions.borrow_mut().push(PaneAction::FilesDropped {
+                        pane_id,
+                        paths: vec![path],
+                    });
+                }
+            }
+            PaneAction::OpenPortalFolder { pane_id } => {
+                if let Some(pane) = st.cfg.panes.iter().find(|p| p.id == pane_id) {
+                    if let Some(ref dir) = pane.portal_path {
+                        let _ = safe_open_item(dir);
+                    }
+                }
+            }
+            PaneAction::CyclePresetTitle { pane_id } => {
+                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                    let cur = PRESET_TITLES
+                        .iter()
+                        .position(|t| t.eq_ignore_ascii_case(&pane.title))
+                        .map(|i| (i + 1) % PRESET_TITLES.len())
+                        .unwrap_or(0);
+                    pane.title = PRESET_TITLES[cur].to_string();
+                    if let Some(win) = st.panes.get(&pane_id) {
+                        win.sync_model(pane, &st.cfg.appearance);
+                    }
+                    changed = true;
+                }
+            }
+            PaneAction::DeletePane { pane_id } => {
+                st.panes.remove(&pane_id);
+                st.cfg.panes.retain(|p| p.id != pane_id);
+                changed = true;
+            }
+        }
+    }
+
+    let settings_evs: Vec<SettingsEvent> = st.settings_events.borrow_mut().drain(..).collect();
+    for ev in settings_evs {
+        match ev {
+            SettingsEvent::SetTheme(theme) => {
+                st.cfg.appearance.theme = theme;
+                resync_all_panes(st);
+                changed = true;
+            }
+            SettingsEvent::SetOpacity(op) => {
+                st.cfg.appearance.opacity = op;
+                resync_all_panes(st);
+                changed = true;
+            }
+            SettingsEvent::SetIconSize(sz) => {
+                st.cfg.appearance.icon_size = sz;
+                resync_all_panes(st);
+                changed = true;
+            }
+            SettingsEvent::ToggleAnimations => {
+                st.cfg.appearance.smooth_animations = !st.cfg.appearance.smooth_animations;
+                resync_all_panes(st);
+                changed = true;
+            }
+            SettingsEvent::ToggleSnapToGrid => {
+                st.cfg.appearance.snap_to_grid = !st.cfg.appearance.snap_to_grid;
+                rebuild_all_panes(st);
+                changed = true;
+            }
+            SettingsEvent::ToggleRollUpOnHover => {
+                st.cfg.appearance.roll_up_on_hover = !st.cfg.appearance.roll_up_on_hover;
+                resync_all_panes(st);
+                changed = true;
+            }
+            SettingsEvent::ToggleItemCounts => {
+                st.cfg.appearance.show_item_counts = !st.cfg.appearance.show_item_counts;
+                resync_all_panes(st);
+                changed = true;
+            }
+            SettingsEvent::ToggleHideNativeIcons => {
+                st.cfg.behavior.hide_native_desktop_icons =
+                    !st.cfg.behavior.hide_native_desktop_icons;
+                let _ = set_native_desktop_icons_visible(!st.cfg.behavior.hide_native_desktop_icons);
+                changed = true;
+            }
+            SettingsEvent::ToggleDoubleClickHide => {
+                st.cfg.behavior.double_click_desktop_quick_hide =
+                    !st.cfg.behavior.double_click_desktop_quick_hide;
+                sync_mouse_hook(st);
+                changed = true;
+            }
+            SettingsEvent::ToggleAutoSort => {
+                st.cfg.behavior.auto_sort_new_desktop_files =
+                    !st.cfg.behavior.auto_sort_new_desktop_files;
+                changed = true;
+            }
+            SettingsEvent::ToggleStartWithWindows => {
+                st.cfg.behavior.start_with_windows = !st.cfg.behavior.start_with_windows;
+                let _ = set_start_with_windows(st.cfg.behavior.start_with_windows);
+                changed = true;
+            }
+            SettingsEvent::NewPane => create_new_pane(st),
+            SettingsEvent::NewFolderPortal => create_new_folder_portal(st),
+            SettingsEvent::SaveSnapshot => save_snapshot(st, "Manual Snapshot".to_string()),
+            SettingsEvent::CheckUpdates => trigger_update_check(st),
+            SettingsEvent::InstallPendingUpdate => trigger_install_pending_update(st),
+        }
+    }
+
+    if changed {
+        save_config_now(st);
+    }
+}
+
+unsafe fn resync_all_panes(st: &AppState) {
+    for pane in &st.cfg.panes {
+        if let Some(win) = st.panes.get(&pane.id) {
+            win.sync_model(pane, &st.cfg.appearance);
+        }
+    }
+}
+
+unsafe fn handle_tray_command(st: &mut AppState, cmd: u32) {
+    match cmd {
+        TRAY_CMD_NEW_PANE => create_new_pane(st),
+        TRAY_CMD_NEW_PORTAL => create_new_folder_portal(st),
+        TRAY_CMD_SEARCH => st.search.toggle(&st.cfg),
+        TRAY_CMD_PEEK => {
+            st.peek_active = !st.peek_active;
+            if st.peek_active {
+                st.cfg.panes_hidden = false;
+            }
+            sync_pane_visibility(st);
+        }
+        TRAY_CMD_TOGGLE_HIDE_PANES => {
+            st.cfg.panes_hidden = !st.cfg.panes_hidden;
+            sync_pane_visibility(st);
+            save_config_now(st);
+        }
+        TRAY_CMD_TOGGLE_NATIVE_ICONS => {
+            let currently_visible = are_native_desktop_icons_visible().unwrap_or(true);
+            let _ = set_native_desktop_icons_visible(!currently_visible);
+            st.cfg.behavior.hide_native_desktop_icons = currently_visible;
+            save_config_now(st);
+        }
+        TRAY_CMD_SAVE_SNAPSHOT => save_snapshot(st, "Manual Snapshot".to_string()),
+        TRAY_CMD_RESTORE_SNAPSHOT => restore_snapshot_by_sig_or_latest(st, None),
+        TRAY_CMD_REIMPORT_DESKTOP => {
+            let touched = route_new_desktop_items(&mut st.cfg);
+            for id in touched {
+                if let (Some(pane), Some(win)) = (
+                    st.cfg.panes.iter().find(|p| p.id == id),
+                    st.panes.get(&id),
+                ) {
+                    win.sync_model(pane, &st.cfg.appearance);
+                }
+            }
+            save_config_now(st);
+        }
+        TRAY_CMD_SETTINGS => st
+            .settings
+            .show(&st.cfg, st.icon_cache.borrow().len()),
+        TRAY_CMD_CHECK_UPDATES => {
+            st.settings
+                .show(&st.cfg, st.icon_cache.borrow().len());
+            trigger_update_check(st);
+        }
+        TRAY_CMD_QUIT => {
+            PostQuitMessage(0);
+        }
+        c if c >= TRAY_CMD_PAGE_BASE
+            && (c - TRAY_CMD_PAGE_BASE) < st.cfg.pages.len() as u32 =>
+        {
+            st.cfg.active_page = (c - TRAY_CMD_PAGE_BASE) as usize;
+            st.cfg.panes_hidden = false;
+            sync_pane_visibility(st);
+            save_config_now(st);
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn controller_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut AppState;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let st = &mut *ptr;
+
+    if msg == st.wakeup_msg {
+        st.settings
+            .show(&st.cfg, st.icon_cache.borrow().len());
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_TRAY_CALLBACK => {
+            let event = (lparam.0 & 0xFFFF) as u32;
+            if event == WM_RBUTTONUP {
+                if let Some(ref tray) = st.tray {
+                    let native_vis = are_native_desktop_icons_visible().unwrap_or(true);
+                    let cmd = tray.show_menu(&st.cfg, native_vis);
+                    if cmd != 0 {
+                        handle_tray_command(st, cmd);
+                    }
+                }
+            } else if event == WM_LBUTTONDBLCLK {
+                st.settings
+                    .show(&st.cfg, st.icon_cache.borrow().len());
+            }
+            LRESULT(0)
+        }
+
+        WM_HOTKEY => {
+            match wparam.0 as i32 {
+                HK_PEEK => handle_tray_command(st, TRAY_CMD_PEEK),
+                HK_SEARCH => st.search.toggle(&st.cfg),
+                HK_QUICK_HIDE => handle_tray_command(st, TRAY_CMD_TOGGLE_HIDE_PANES),
+                HK_PAGE_PREV => {
+                    let len = st.cfg.pages.len().max(1);
+                    st.cfg.active_page = if st.cfg.active_page == 0 {
+                        len - 1
+                    } else {
+                        st.cfg.active_page - 1
+                    };
+                    st.cfg.panes_hidden = false;
+                    sync_pane_visibility(st);
+                    save_config_now(st);
+                }
+                HK_PAGE_NEXT => {
+                    let len = st.cfg.pages.len().max(1);
+                    st.cfg.active_page = (st.cfg.active_page + 1) % len;
+                    st.cfg.panes_hidden = false;
+                    sync_pane_visibility(st);
+                    save_config_now(st);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_DESKTOP_DBLCLICK => {
+            if wparam.0 == app_msg_token() {
+                handle_tray_command(st, TRAY_CMD_TOGGLE_HIDE_PANES);
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_DRAIN => {
+            if wparam.0 == app_msg_token() {
+                drain_pending_actions(st);
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_WATCH => {
+            if wparam.0 != app_msg_token() {
+                return LRESULT(0);
+            }
+            let mut changed = false;
+            while let Ok(ev) = st.watch_rx.try_recv() {
+                match ev {
+                    WatchEvent::DesktopChanged => {
+                        let touched = route_new_desktop_items(&mut st.cfg);
+                        for id in touched {
+                            if let (Some(pane), Some(win)) = (
+                                st.cfg.panes.iter().find(|p| p.id == id),
+                                st.panes.get(&id),
+                            ) {
+                                win.sync_model(pane, &st.cfg.appearance);
+                            }
+                            changed = true;
+                        }
+                    }
+                    WatchEvent::PortalChanged { pane_id } => {
+                        if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                            if refresh_portal_pane(pane) {
+                                if let Some(win) = st.panes.get(&pane_id) {
+                                    win.sync_model(pane, &st.cfg.appearance);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if changed {
+                save_config_now(st);
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_UPDATE_RESULT => {
+            if wparam.0 != app_msg_token() {
+                return LRESULT(0);
+            }
+            while let Ok(msg) = st.update_rx.try_recv() {
+                match msg {
+                    UpdateThreadMsg::Status(text) => {
+                        st.settings.set_update_status(text, None);
+                    }
+                    #[cfg(feature = "standalone-updater")]
+                    UpdateThreadMsg::Available(info) => {
+                        let status = format!(
+                            "v{} available (current v{}) — {} ready to download & verify",
+                            info.latest_version, info.current_version, info.asset_name
+                        );
+                        let ver = info.latest_version.clone();
+                        st.pending_update = Some(info);
+                        st.settings.set_update_status(status, Some(ver));
+                    }
+                    UpdateThreadMsg::StagedReady => {
+                        st.settings
+                            .set_update_status("Installer launched — restarting Muntin...".into(), None);
+                        PostQuitMessage(0);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_DISPLAYCHANGE => {
+            let prev = st.last_monitor_sig.clone();
+            let next = monitor_topology_signature();
+            if next != prev {
+                save_snapshot(st, format!("Auto ({prev})"));
+                st.last_monitor_sig = next.clone();
+                restore_snapshot_by_sig_or_latest(st, Some(&next));
+                for win in st.panes.values() {
+                    win.ensure_desktop_zorder();
+                }
+            }
+            LRESULT(0)
+        }
+
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Safely copies a single dropped local regular file into a Folder Portal without TOCTOU overwrites,
+/// symlink/junction redirection, NTFS ADS injection, or unbounded disk writes.
+fn safe_copy_dropped_file_into_portal(src: &str, portal_dir: &Path) -> Result<()> {
+    if !is_safe_user_path(src) {
+        return Ok(());
+    }
+    let src_p = Path::new(src);
+    if has_reparse_ancestor(src_p) || has_reparse_ancestor(portal_dir) {
+        return Ok(());
+    }
+    let meta = fs::symlink_metadata(src_p)?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_PORTAL_DROP_COPY_BYTES {
+        return Ok(());
+    }
+    let Some(name_os) = src_p.file_name() else {
+        return Ok(());
+    };
+    let name_str = name_os.to_string_lossy();
+    if name_str.contains(':') || name_str.contains("..") {
+        return Ok(());
+    }
+    let dst = portal_dir.join(name_os);
+    if is_reparse_point(&dst) {
+        return Ok(());
+    }
+
+    let mut reader = File::open(src_p)?;
+    // `create_new(true)` is atomic on NTFS: fails if file or dangling symlink already exists!
+    let mut writer = OpenOptions::new().write(true).create_new(true).open(&dst)?;
+    let mut limited = std::io::Read::take(&mut reader, MAX_PORTAL_DROP_COPY_BYTES + 1);
+    let copied = std::io::copy(&mut limited, &mut writer)?;
+    if copied > MAX_PORTAL_DROP_COPY_BYTES {
+        drop(writer);
+        let _ = fs::remove_file(&dst);
+    }
+    Ok(())
+}

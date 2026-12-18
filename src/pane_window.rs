@@ -1,0 +1,1112 @@
+//! Native Win32 glass Pane window:
+//! - Frameless hardware-rounded DWM Acrylic/Mica window (`WS_POPUP | WS_EX_TOOLWINDOW`)
+//! - Desktop-layer Z-order pinning (`HWND_BOTTOM`) + Instant Peek elevation (`HWND_TOPMOST`)
+//! - Smooth cubic ease-out Roll-Up / Hover-Unfurl animation (0% CPU when idle!)
+//! - Magnetic snap-to-grid & sibling alignment on move/resize
+//! - Drag-and-Drop (`WM_DROPFILES`), scrolling, inline type-to-filter, and native context menus
+
+use crate::desktop::to_wide;
+use crate::error::Result;
+use crate::icon_cache::IconCache;
+use crate::model::{
+    AccentTint, AppearanceSettings, PaneModel, SortOrder, HEADER_HEIGHT_DIP, MAX_PANE_HEIGHT,
+    MAX_PANE_WIDTH, MIN_PANE_HEIGHT, MIN_PANE_WIDTH,
+};
+use crate::renderer::{
+    GraphicsContext, HeaderButton, PaneLayoutMetrics, PaneRenderState, PaneRenderer,
+};
+use crate::rules::is_safe_user_path;
+use crate::theme::{apply_dwm_glass, resolve_palette};
+use crate::win_raii::OwnedHmenu;
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Once;
+use std::time::Instant;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
+    GetCursorPos, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, RegisterClassExW,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    CS_DBLCLKS, GWLP_USERDATA, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
+    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MINMAXINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    WINDOWPOS, WM_CHAR, WM_CONTEXTMENU, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
+    WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_ACCEPTFILES, WS_EX_TOOLWINDOW, WS_POPUP,
+};
+
+const PANE_CLASS_NAME: &str = "MuntinGlassPaneWindow";
+const ANIM_TIMER_ID: usize = 101;
+const ANIM_INTERVAL_MS: u32 = 12; // ~83Hz smooth animation while moving, killed immediately at rest
+
+// Context menu command IDs
+const CMD_OPEN_ITEM: u32 = 1001;
+const CMD_REVEAL_ITEM: u32 = 1002;
+const CMD_PIN_ITEM: u32 = 1003;
+const CMD_REMOVE_ITEM: u32 = 1004;
+const CMD_PROPS_ITEM: u32 = 1005;
+
+const CMD_TOGGLE_ROLLUP: u32 = 2001;
+const CMD_TOGGLE_LOCK: u32 = 2002;
+const CMD_ADD_FILES: u32 = 2003;
+const CMD_SORT_KIND: u32 = 2004;
+const CMD_SORT_NAME: u32 = 2005;
+const CMD_SORT_MANUAL: u32 = 2006;
+const CMD_OPEN_PORTAL_DIR: u32 = 2007;
+const CMD_DELETE_PANE: u32 = 2008;
+const CMD_RENAME_CYCLE: u32 = 2009;
+const CMD_ACCENT_BASE: u32 = 2100;
+
+#[derive(Debug, Clone)]
+pub enum PaneAction {
+    OpenItem { path: String },
+    RevealItem { path: String },
+    ShowProperties { path: String },
+    TogglePinItem { pane_id: String, path: String },
+    RemoveItem { pane_id: String, path: String },
+    FilesDropped { pane_id: String, paths: Vec<String> },
+    MovedOrResized {
+        pane_id: String,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    },
+    ToggleRollUp { pane_id: String },
+    ToggleLock { pane_id: String },
+    SetAccent { pane_id: String, accent: AccentTint },
+    SetSortOrder { pane_id: String, order: SortOrder },
+    RequestAddFiles { pane_id: String },
+    OpenPortalFolder { pane_id: String },
+    CyclePresetTitle { pane_id: String },
+    DeletePane { pane_id: String },
+}
+
+pub type SnapBoundsFn = Rc<dyn Fn(&str, i32, i32, i32, i32) -> (i32, i32)>;
+
+struct AnimState {
+    start_h: f32,
+    target_h: f32,
+    started: Instant,
+    duration_sec: f32,
+}
+
+struct PaneWindowInner {
+    hwnd: HWND,
+    model: PaneModel,
+    appearance: AppearanceSettings,
+    renderer: PaneRenderer,
+    gfx: Rc<GraphicsContext>,
+    icon_cache: Rc<RefCell<IconCache>>,
+    on_action: Rc<RefCell<Vec<PaneAction>>>,
+    snap_fn: SnapBoundsFn,
+    hovered_item: Option<usize>,
+    hovered_header_btn: HeaderButton,
+    header_hovered: bool,
+    mouse_tracking: bool,
+    hover_unfurled: bool,
+    drag_over: bool,
+    scroll_y: f32,
+    filter_text: String,
+    peek_active: bool,
+    painting: bool,
+    anim: Option<AnimState>,
+}
+
+pub struct PaneWindow {
+    hwnd: HWND,
+    inner_ptr: *mut PaneWindowInner,
+}
+
+impl PaneWindow {
+    pub fn register_class() -> Result<()> {
+        static REGISTER_ONCE: Once = Once::new();
+        let mut init_err: Option<windows::core::Error> = None;
+        REGISTER_ONCE.call_once(|| {
+            let class_w = to_wide(PANE_CLASS_NAME);
+            unsafe {
+                let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: CS_DBLCLKS,
+                    lpfnWndProc: Some(pane_wnd_proc),
+                    hInstance: hinst,
+                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                    lpszClassName: PCWSTR(class_w.as_ptr()),
+                    ..Default::default()
+                };
+                if RegisterClassExW(&wc) == 0 {
+                    init_err = Some(windows::core::Error::from_win32());
+                }
+            }
+        });
+        if let Some(e) = init_err {
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    pub fn create(
+        model: PaneModel,
+        appearance: AppearanceSettings,
+        gfx: Rc<GraphicsContext>,
+        icon_cache: Rc<RefCell<IconCache>>,
+        action_queue: Rc<RefCell<Vec<PaneAction>>>,
+        snap_fn: SnapBoundsFn,
+    ) -> Result<Self> {
+        Self::register_class()?;
+
+        let initial_h = if model.rolled_up {
+            HEADER_HEIGHT_DIP as i32
+        } else {
+            model.height
+        };
+        let class_w = to_wide(PANE_CLASS_NAME);
+        let title_w = to_wide(&model.title);
+
+        let inner = Box::new(PaneWindowInner {
+            hwnd: HWND::default(),
+            model: model.clone(),
+            appearance: appearance.clone(),
+            renderer: PaneRenderer::new(),
+            gfx,
+            icon_cache,
+            on_action: action_queue,
+            snap_fn,
+            hovered_item: None,
+            hovered_header_btn: HeaderButton::None,
+            header_hovered: false,
+            mouse_tracking: false,
+            hover_unfurled: false,
+            drag_over: false,
+            scroll_y: 0.0,
+            filter_text: String::new(),
+            peek_active: false,
+            painting: false,
+            anim: None,
+        });
+        let inner_ptr = Box::into_raw(inner);
+
+        let hwnd = unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_ACCEPTFILES,
+                PCWSTR(class_w.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
+                WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                model.x,
+                model.y,
+                model.width,
+                initial_h,
+                HWND::default(),
+                HMENU::default(),
+                hinst,
+                None,
+            )
+        };
+
+        let hwnd = match hwnd {
+            Ok(h) => h,
+            Err(e) => {
+                unsafe {
+                    drop(Box::from_raw(inner_ptr));
+                }
+                return Err(e.into());
+            }
+        };
+
+        unsafe {
+            (*inner_ptr).hwnd = hwnd;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, inner_ptr as isize);
+            DragAcceptFiles(hwnd, true);
+            let palette = resolve_palette(appearance.theme, appearance.opacity, model.accent);
+            apply_dwm_glass(hwnd, &palette);
+            (*inner_ptr)
+                .renderer
+                .resize(model.width.max(1) as u32, initial_h.max(1) as u32);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                model.x,
+                model.y,
+                model.width,
+                initial_h,
+                SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+
+        Ok(Self { hwnd, inner_ptr })
+    }
+
+    pub fn pane_id(&self) -> String {
+        unsafe { (*self.inner_ptr).model.id.clone() }
+    }
+
+    pub fn sync_model(&self, model: &PaneModel, appearance: &AppearanceSettings) {
+        unsafe {
+            let inner = &mut *self.inner_ptr;
+            let theme_changed = inner.appearance.theme != appearance.theme
+                || (inner.appearance.opacity - appearance.opacity).abs() > 0.005
+                || inner.model.accent != model.accent;
+            let roll_changed = inner.model.rolled_up != model.rolled_up;
+            let geom_changed = inner.model.x != model.x
+                || inner.model.y != model.y
+                || inner.model.width != model.width
+                || inner.model.height != model.height;
+
+            inner.model = model.clone();
+            inner.appearance = appearance.clone();
+
+            if theme_changed {
+                let palette = resolve_palette(appearance.theme, appearance.opacity, model.accent);
+                apply_dwm_glass(self.hwnd, &palette);
+            }
+
+            if roll_changed {
+                inner.hover_unfurled = false;
+                let target_h = if model.rolled_up {
+                    HEADER_HEIGHT_DIP
+                } else {
+                    model.height as f32
+                };
+                start_height_animation(inner, target_h);
+            } else if geom_changed {
+                let h = if model.rolled_up && !inner.hover_unfurled {
+                    HEADER_HEIGHT_DIP as i32
+                } else {
+                    model.height
+                };
+                let z = if inner.peek_active {
+                    HWND_TOPMOST
+                } else {
+                    HWND_BOTTOM
+                };
+                let _ = SetWindowPos(self.hwnd, z, model.x, model.y, model.width, h, SWP_NOACTIVATE);
+            }
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            let inner = &mut *self.inner_ptr;
+            if visible {
+                let z = if inner.peek_active {
+                    HWND_TOPMOST
+                } else {
+                    HWND_BOTTOM
+                };
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    z,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                let _ = InvalidateRect(self.hwnd, None, false);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                // Release GPU bitmaps while hidden to minimize memory footprint
+                inner.renderer.discard_resources();
+            }
+        }
+    }
+
+    pub fn set_peek(&self, peek: bool) {
+        unsafe {
+            let inner = &mut *self.inner_ptr;
+            inner.peek_active = peek;
+            let z = if peek { HWND_TOPMOST } else { HWND_BOTTOM };
+            let _ = SetWindowPos(
+                self.hwnd,
+                z,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    pub fn ensure_desktop_zorder(&self) {
+        unsafe {
+            let inner = &*self.inner_ptr;
+            if !inner.peek_active {
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
+impl Drop for PaneWindow {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hwnd.is_invalid() {
+                let _ = KillTimer(self.hwnd, ANIM_TIMER_ID);
+                SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.hwnd);
+            }
+            if !self.inner_ptr.is_null() {
+                drop(Box::from_raw(self.inner_ptr));
+                self.inner_ptr = std::ptr::null_mut();
+            }
+        }
+    }
+}
+
+fn start_height_animation(inner: &mut PaneWindowInner, target_h: f32) {
+    let mut rc = RECT::default();
+    let cur_h = unsafe {
+        if GetWindowRect(inner.hwnd, &mut rc).is_ok() {
+            (rc.bottom - rc.top) as f32
+        } else {
+            inner.model.height as f32
+        }
+    };
+
+    if !inner.appearance.smooth_animations || (cur_h - target_h).abs() < 2.0 {
+        inner.anim = None;
+        unsafe {
+            let _ = KillTimer(inner.hwnd, ANIM_TIMER_ID);
+            let _ = SetWindowPos(
+                inner.hwnd,
+                HWND::default(),
+                0,
+                0,
+                inner.model.width,
+                target_h.round() as i32,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        return;
+    }
+
+    inner.anim = Some(AnimState {
+        start_h: cur_h,
+        target_h,
+        started: Instant::now(),
+        duration_sec: 0.17,
+    });
+    unsafe {
+        let _ = SetTimer(inner.hwnd, ANIM_TIMER_ID, ANIM_INTERVAL_MS, None);
+    }
+}
+
+unsafe extern "system" fn pane_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PaneWindowInner;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let inner = &mut *ptr;
+
+    match msg {
+        WM_NCCALCSIZE => LRESULT(0),
+        WM_ERASEBKGND => LRESULT(1),
+
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0
+                && (lparam.0 as usize).is_multiple_of(std::mem::align_of::<MINMAXINFO>())
+            {
+                let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+                mmi.ptMinTrackSize.x = MIN_PANE_WIDTH;
+                mmi.ptMinTrackSize.y = if inner.model.rolled_up {
+                    HEADER_HEIGHT_DIP as i32
+                } else {
+                    MIN_PANE_HEIGHT
+                };
+                mmi.ptMaxTrackSize.x = MAX_PANE_WIDTH;
+                mmi.ptMaxTrackSize.y = MAX_PANE_HEIGHT;
+            }
+            LRESULT(0)
+        }
+
+        WM_WINDOWPOSCHANGING => {
+            if lparam.0 != 0
+                && (lparam.0 as usize).is_multiple_of(std::mem::align_of::<WINDOWPOS>())
+            {
+                let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                if inner.peek_active {
+                    wp.hwndInsertAfter = HWND_TOPMOST;
+                } else {
+                    wp.hwndInsertAfter = HWND_BOTTOM;
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_SIZE => {
+            let w = (lparam.0 & 0xFFFF) as u32;
+            let h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            inner.renderer.resize(w, h);
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+
+        WM_NCHITTEST => {
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rc);
+            let lx = sx - rc.left;
+            let ly = sy - rc.top;
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+
+            if !inner.model.locked {
+                let border = 7;
+                let left = lx < border;
+                let right = lx >= w - border;
+                let top = ly < border;
+                let bottom = ly >= h - border && !inner.model.rolled_up;
+
+                if top && left {
+                    return LRESULT(HTTOPLEFT as isize);
+                }
+                if top && right {
+                    return LRESULT(HTTOPRIGHT as isize);
+                }
+                if bottom && left {
+                    return LRESULT(HTBOTTOMLEFT as isize);
+                }
+                if bottom && right {
+                    return LRESULT(HTBOTTOMRIGHT as isize);
+                }
+                if left {
+                    return LRESULT(HTLEFT as isize);
+                }
+                if right {
+                    return LRESULT(HTRIGHT as isize);
+                }
+                if top {
+                    return LRESULT(HTTOP as isize);
+                }
+                if bottom {
+                    return LRESULT(HTBOTTOM as isize);
+                }
+            }
+
+            // Header bar drags the Pane unless hovering one of the header buttons
+            if (ly as f32) < HEADER_HEIGHT_DIP {
+                let metrics = PaneLayoutMetrics::compute(
+                    w as f32,
+                    h as f32,
+                    inner.model.items.len(),
+                    &inner.appearance,
+                );
+                if metrics.hit_test_header_button(lx as f32, ly as f32) == HeaderButton::None
+                    && !inner.model.locked
+                {
+                    return LRESULT(HTCAPTION as isize);
+                }
+            }
+
+            LRESULT(HTCLIENT as isize)
+        }
+
+        WM_EXITSIZEMOVE => {
+            let mut rc = RECT::default();
+            if GetWindowRect(hwnd, &mut rc).is_ok() {
+                let w = (rc.right - rc.left).clamp(MIN_PANE_WIDTH, MAX_PANE_WIDTH);
+                let h = if inner.model.rolled_up && !inner.hover_unfurled {
+                    inner.model.height
+                } else {
+                    (rc.bottom - rc.top).clamp(MIN_PANE_HEIGHT, MAX_PANE_HEIGHT)
+                };
+                let (sx, sy) = (inner.snap_fn)(&inner.model.id, rc.left, rc.top, w, h);
+                if sx != rc.left || sy != rc.top {
+                    let cur_h = rc.bottom - rc.top;
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND::default(),
+                        sx,
+                        sy,
+                        w,
+                        cur_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                inner.model.x = sx;
+                inner.model.y = sy;
+                inner.model.width = w;
+                inner.model.height = h;
+                inner.on_action.borrow_mut().push(PaneAction::MovedOrResized {
+                    pane_id: inner.model.id.clone(),
+                    x: sx,
+                    y: sy,
+                    width: w,
+                    height: h,
+                });
+            }
+            LRESULT(0)
+        }
+
+        WM_MOUSEMOVE => {
+            if !inner.mouse_tracking {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                let _ = TrackMouseEvent(&mut tme);
+                inner.mouse_tracking = true;
+            }
+
+            // Hover-unfurl when rolled up!
+            if inner.model.rolled_up && inner.appearance.roll_up_on_hover && !inner.hover_unfurled {
+                inner.hover_unfurled = true;
+                start_height_animation(inner, inner.model.height as f32);
+            }
+
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut cr = RECT::default();
+            let _ = GetClientRect(hwnd, &mut cr);
+            let count = filtered_indices(inner).len();
+            let metrics = PaneLayoutMetrics::compute(
+                cr.right as f32,
+                cr.bottom as f32,
+                count,
+                &inner.appearance,
+            );
+
+            let new_header_hovered = y < HEADER_HEIGHT_DIP;
+            let new_btn = metrics.hit_test_header_button(x, y);
+            let new_item = if inner.model.rolled_up && !inner.hover_unfurled {
+                None
+            } else {
+                metrics.hit_test_item(x, y, count, inner.scroll_y)
+            };
+
+            if new_header_hovered != inner.header_hovered
+                || new_btn != inner.hovered_header_btn
+                || new_item != inner.hovered_item
+            {
+                inner.header_hovered = new_header_hovered;
+                inner.hovered_header_btn = new_btn;
+                inner.hovered_item = new_item;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+
+        WM_MOUSELEAVE => {
+            inner.mouse_tracking = false;
+            inner.header_hovered = false;
+            inner.hovered_header_btn = HeaderButton::None;
+            inner.hovered_item = None;
+            if inner.model.rolled_up && inner.hover_unfurled {
+                // Only roll back up if cursor genuinely left the window rect (ignore transient non-client hops)
+                let mut pt = POINT::default();
+                let mut rc = RECT::default();
+                if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rc).is_ok() {
+                    let inside = pt.x >= rc.left
+                        && pt.x <= rc.right
+                        && pt.y >= rc.top
+                        && pt.y <= rc.bottom;
+                    if !inside {
+                        inner.hover_unfurled = false;
+                        start_height_animation(inner, HEADER_HEIGHT_DIP);
+                    }
+                }
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let mut cr = RECT::default();
+            let _ = GetClientRect(hwnd, &mut cr);
+            let metrics = PaneLayoutMetrics::compute(
+                cr.right as f32,
+                cr.bottom as f32,
+                inner.model.items.len(),
+                &inner.appearance,
+            );
+            match metrics.hit_test_header_button(x, y) {
+                HeaderButton::RollUp => {
+                    inner.on_action.borrow_mut().push(PaneAction::ToggleRollUp {
+                        pane_id: inner.model.id.clone(),
+                    });
+                }
+                HeaderButton::AddItem => {
+                    inner
+                        .on_action
+                        .borrow_mut()
+                        .push(PaneAction::RequestAddFiles {
+                            pane_id: inner.model.id.clone(),
+                        });
+                }
+                HeaderButton::Menu => {
+                    show_header_context_menu(hwnd, inner);
+                }
+                HeaderButton::None => {}
+            }
+            LRESULT(0)
+        }
+
+        WM_LBUTTONUP => {
+            // Single click on an item launches cleanly in Peek mode, double-click launches normally
+            if inner.peek_active {
+                let x = (lparam.0 & 0xFFFF) as i16 as f32;
+                let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                if let Some(path) = hit_test_filtered_path(hwnd, inner, x, y) {
+                    inner
+                        .on_action
+                        .borrow_mut()
+                        .push(PaneAction::OpenItem { path });
+                }
+            }
+            LRESULT(0)
+        }
+
+        WM_LBUTTONDBLCLK => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            if y < HEADER_HEIGHT_DIP {
+                inner.on_action.borrow_mut().push(PaneAction::ToggleRollUp {
+                    pane_id: inner.model.id.clone(),
+                });
+            } else if let Some(path) = hit_test_filtered_path(hwnd, inner, x, y) {
+                inner
+                    .on_action
+                    .borrow_mut()
+                    .push(PaneAction::OpenItem { path });
+            }
+            LRESULT(0)
+        }
+
+        WM_RBUTTONUP | WM_CONTEXTMENU => {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let mut rc = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut rc);
+            let lx = (pt.x - rc.left) as f32;
+            let ly = (pt.y - rc.top) as f32;
+
+            if ly >= HEADER_HEIGHT_DIP {
+                if let Some(path) = hit_test_filtered_path(hwnd, inner, lx, ly) {
+                    show_item_context_menu(hwnd, inner, &path);
+                    return LRESULT(0);
+                }
+            }
+            show_header_context_menu(hwnd, inner);
+            LRESULT(0)
+        }
+
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as i16) as f32;
+            let mut cr = RECT::default();
+            let _ = GetClientRect(hwnd, &mut cr);
+            let count = filtered_indices(inner).len();
+            let metrics = PaneLayoutMetrics::compute(
+                cr.right as f32,
+                cr.bottom as f32,
+                count,
+                &inner.appearance,
+            );
+            inner.scroll_y = (inner.scroll_y - (delta / 120.0) * 44.0).clamp(0.0, metrics.max_scroll);
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+
+        WM_CHAR => {
+            let ch = char::from_u32(wparam.0 as u32).unwrap_or('\0');
+            if ch == '\x08' {
+                inner.filter_text.pop();
+                inner.scroll_y = 0.0;
+                let _ = InvalidateRect(hwnd, None, false);
+            } else if ch == '\x1b' {
+                inner.filter_text.clear();
+                let _ = InvalidateRect(hwnd, None, false);
+            } else if !ch.is_control() && inner.filter_text.len() < 32 {
+                inner.filter_text.push(ch);
+                inner.scroll_y = 0.0;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+
+        WM_KEYDOWN => {
+            if wparam.0 == 0x1B && !inner.filter_text.is_empty() {
+                inner.filter_text.clear();
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            LRESULT(0)
+        }
+
+        WM_DROPFILES => {
+            if wparam.0 == 0 || inner.model.locked {
+                return LRESULT(0);
+            }
+            let hdrop = HDROP(wparam.0 as *mut _);
+            let raw_count = DragQueryFileW(hdrop, u32::MAX, None);
+            if raw_count == 0 || raw_count == u32::MAX {
+                return LRESULT(0);
+            }
+            let count = raw_count.min(128);
+            let mut paths = Vec::with_capacity(count as usize);
+            let mut buf = vec![0u16; 1024];
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, Some(&mut buf));
+                if len > 0 && (len as usize) < buf.len() {
+                    let s = String::from_utf16_lossy(&buf[..len as usize]);
+                    if is_safe_user_path(&s) {
+                        paths.push(s);
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            inner.drag_over = false;
+            if !paths.is_empty() {
+                inner.on_action.borrow_mut().push(PaneAction::FilesDropped {
+                    pane_id: inner.model.id.clone(),
+                    paths,
+                });
+            }
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+
+        WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
+            if let Some(ref anim) = inner.anim {
+                let t = (anim.started.elapsed().as_secs_f32() / anim.duration_sec).clamp(0.0, 1.0);
+                // Smooth cubic ease-out: 1 - (1 - t)^3
+                let eased = 1.0 - (1.0 - t).powi(3);
+                let next_h = (anim.start_h + (anim.target_h - anim.start_h) * eased).round() as i32;
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    0,
+                    0,
+                    inner.model.width,
+                    next_h.max(HEADER_HEIGHT_DIP as i32),
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                if t >= 1.0 {
+                    inner.anim = None;
+                    let _ = KillTimer(hwnd, ANIM_TIMER_ID);
+                }
+            } else {
+                let _ = KillTimer(hwnd, ANIM_TIMER_ID);
+            }
+            LRESULT(0)
+        }
+
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            if !inner.painting {
+                inner.painting = true;
+                let state = PaneRenderState {
+                    pane: &inner.model,
+                    appearance: &inner.appearance,
+                    hovered_item: inner.hovered_item,
+                    hovered_header_btn: inner.hovered_header_btn,
+                    header_hovered: inner.header_hovered,
+                    drag_over: inner.drag_over,
+                    scroll_y: inner.scroll_y,
+                    filter_text: &inner.filter_text,
+                    visually_rolled: inner.model.rolled_up
+                        && !inner.hover_unfurled
+                        && inner.anim.is_none(),
+                    peek_active: inner.peek_active,
+                };
+                let _ = inner
+                    .renderer
+                    .render(&inner.gfx, hwnd, &state, &inner.icon_cache);
+                inner.painting = false;
+            }
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+
+        WM_SYSCOMMAND => {
+            // Prevent accidental Alt+F4 closing a single Pane window
+            if (wparam.0 & 0xFFF0) == 0xF060 {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_DESTROY => {
+            let _ = KillTimer(hwnd, ANIM_TIMER_ID);
+            LRESULT(0)
+        }
+
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn filtered_indices(inner: &PaneWindowInner) -> Vec<usize> {
+    if inner.filter_text.is_empty() {
+        (0..inner.model.items.len()).collect()
+    } else {
+        let q = inner.filter_text.to_ascii_lowercase();
+        inner
+            .model
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.display_name.to_ascii_lowercase().contains(&q))
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+unsafe fn hit_test_filtered_path(
+    hwnd: HWND,
+    inner: &PaneWindowInner,
+    x: f32,
+    y: f32,
+) -> Option<String> {
+    let mut cr = RECT::default();
+    let _ = GetClientRect(hwnd, &mut cr);
+    let indices = filtered_indices(inner);
+    let metrics = PaneLayoutMetrics::compute(
+        cr.right as f32,
+        cr.bottom as f32,
+        indices.len(),
+        &inner.appearance,
+    );
+    let vis_idx = metrics.hit_test_item(x, y, indices.len(), inner.scroll_y)?;
+    let real_idx = *indices.get(vis_idx)?;
+    inner.model.items.get(real_idx).map(|i| i.path.clone())
+}
+
+unsafe fn show_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner, path: &str) {
+    let Ok(hmenu) = CreatePopupMenu() else {
+        return;
+    };
+    let menu = OwnedHmenu(hmenu);
+    let is_pinned = inner
+        .model
+        .items
+        .iter()
+        .find(|i| i.path.eq_ignore_ascii_case(path))
+        .map(|i| i.pinned)
+        .unwrap_or(false);
+
+    append_item(menu.0, CMD_OPEN_ITEM, "Open");
+    append_item(menu.0, CMD_REVEAL_ITEM, "Open File Location");
+    append_item(
+        menu.0,
+        CMD_PIN_ITEM,
+        if is_pinned { "Unpin from Top" } else { "Pin to Top" },
+    );
+    let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
+    append_item(menu.0, CMD_PROPS_ITEM, "Properties");
+    if inner.model.kind == crate::model::PaneKind::VirtualGroup {
+        let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
+        append_item(menu.0, CMD_REMOVE_ITEM, "Remove from Pane (Keeps File)");
+    }
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let cmd = TrackPopupMenu(
+        menu.0,
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    )
+    .0 as u32;
+
+    match cmd {
+        CMD_OPEN_ITEM => inner.on_action.borrow_mut().push(PaneAction::OpenItem {
+            path: path.to_string(),
+        }),
+        CMD_REVEAL_ITEM => inner.on_action.borrow_mut().push(PaneAction::RevealItem {
+            path: path.to_string(),
+        }),
+        CMD_PIN_ITEM => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::TogglePinItem {
+                pane_id: inner.model.id.clone(),
+                path: path.to_string(),
+            }),
+        CMD_PROPS_ITEM => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::ShowProperties {
+                path: path.to_string(),
+            }),
+        CMD_REMOVE_ITEM => inner.on_action.borrow_mut().push(PaneAction::RemoveItem {
+            pane_id: inner.model.id.clone(),
+            path: path.to_string(),
+        }),
+        _ => {}
+    }
+}
+
+unsafe fn show_header_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) {
+    let Ok(hmenu) = CreatePopupMenu() else {
+        return;
+    };
+    let menu = OwnedHmenu(hmenu);
+
+    append_item(
+        menu.0,
+        CMD_TOGGLE_ROLLUP,
+        if inner.model.rolled_up {
+            "Unroll Pane"
+        } else {
+            "Roll Up Pane"
+        },
+    );
+    append_checked(menu.0, CMD_TOGGLE_LOCK, "Lock Position & Size", inner.model.locked);
+    append_item(menu.0, CMD_ADD_FILES, "Add File to Pane...");
+    if inner.model.kind == crate::model::PaneKind::FolderPortal {
+        append_item(menu.0, CMD_OPEN_PORTAL_DIR, "Open Portal Folder in Explorer");
+    }
+    append_item(menu.0, CMD_RENAME_CYCLE, "Cycle Pane Label");
+    let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
+
+    append_checked(
+        menu.0,
+        CMD_SORT_KIND,
+        "Sort: Folders First",
+        inner.model.sort_order == SortOrder::KindThenName,
+    );
+    append_checked(
+        menu.0,
+        CMD_SORT_NAME,
+        "Sort: Name (A-Z)",
+        inner.model.sort_order == SortOrder::NameAsc,
+    );
+    append_checked(
+        menu.0,
+        CMD_SORT_MANUAL,
+        "Sort: Manual",
+        inner.model.sort_order == SortOrder::Manual,
+    );
+    let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
+
+    for (i, accent) in AccentTint::ALL.iter().enumerate() {
+        append_checked(
+            menu.0,
+            CMD_ACCENT_BASE + i as u32,
+            &format!("Accent: {}", accent.display_name()),
+            inner.model.accent == *accent,
+        );
+    }
+
+    let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
+    append_item(menu.0, CMD_DELETE_PANE, "Delete Pane (Keeps Files on Disk)");
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let cmd = TrackPopupMenu(
+        menu.0,
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    )
+    .0 as u32;
+
+    match cmd {
+        CMD_TOGGLE_ROLLUP => inner.on_action.borrow_mut().push(PaneAction::ToggleRollUp {
+            pane_id: inner.model.id.clone(),
+        }),
+        CMD_TOGGLE_LOCK => inner.on_action.borrow_mut().push(PaneAction::ToggleLock {
+            pane_id: inner.model.id.clone(),
+        }),
+        CMD_ADD_FILES => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::RequestAddFiles {
+                pane_id: inner.model.id.clone(),
+            }),
+        CMD_OPEN_PORTAL_DIR => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::OpenPortalFolder {
+                pane_id: inner.model.id.clone(),
+            }),
+        CMD_RENAME_CYCLE => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::CyclePresetTitle {
+                pane_id: inner.model.id.clone(),
+            }),
+        CMD_SORT_KIND => inner.on_action.borrow_mut().push(PaneAction::SetSortOrder {
+            pane_id: inner.model.id.clone(),
+            order: SortOrder::KindThenName,
+        }),
+        CMD_SORT_NAME => inner.on_action.borrow_mut().push(PaneAction::SetSortOrder {
+            pane_id: inner.model.id.clone(),
+            order: SortOrder::NameAsc,
+        }),
+        CMD_SORT_MANUAL => inner.on_action.borrow_mut().push(PaneAction::SetSortOrder {
+            pane_id: inner.model.id.clone(),
+            order: SortOrder::Manual,
+        }),
+        CMD_DELETE_PANE => inner.on_action.borrow_mut().push(PaneAction::DeletePane {
+            pane_id: inner.model.id.clone(),
+        }),
+        c if c >= CMD_ACCENT_BASE && c < CMD_ACCENT_BASE + AccentTint::ALL.len() as u32 => {
+            let accent = AccentTint::ALL[(c - CMD_ACCENT_BASE) as usize];
+            inner.on_action.borrow_mut().push(PaneAction::SetAccent {
+                pane_id: inner.model.id.clone(),
+                accent,
+            });
+        }
+        _ => {}
+    }
+}
+
+unsafe fn append_item(menu: HMENU, id: u32, label: &str) {
+    let w = to_wide(label);
+    let _ = AppendMenuW(menu, MF_STRING, id as usize, PCWSTR(w.as_ptr()));
+}
+
+unsafe fn append_checked(menu: HMENU, id: u32, label: &str, checked: bool) {
+    let w = to_wide(label);
+    let flags = if checked {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
+    let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(w.as_ptr()));
+}
+
+
