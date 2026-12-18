@@ -34,9 +34,20 @@ fn main() {
 
         let mut res = winresource::WindowsResource::new();
         res.set_manifest(&manifest);
+        res.set("ProductName", "Muntin");
+        res.set(
+            "FileDescription",
+            "Muntin — Lightweight Windows 11 Desktop Organizer",
+        );
+        res.set("CompanyName", "Muntin (d1same)");
+        res.set("OriginalFilename", "muntin.exe");
+        res.set("InternalName", "muntin");
+        res.set("LegalCopyright", "Copyright (c) 2026 Muntin Contributors");
+        res.set("FileVersion", &win_ver);
+        res.set("ProductVersion", &win_ver);
         assert!(
             std::path::Path::new("assets/muntin.ico").exists(),
-            "assets/muntin.ico is missing; run scripts/generate-assets.ps1 first"
+            "assets/muntin.ico is missing; run scripts/build-brand-assets.ps1 first"
         );
         res.set_icon("assets/muntin.ico");
 
