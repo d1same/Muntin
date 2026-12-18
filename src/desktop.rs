@@ -361,9 +361,13 @@ pub fn safe_reveal_in_explorer(path: &str) -> Result<()> {
     Ok(())
 }
 
-/// Safely opens strictly allowlisted Microsoft Store update URIs only.
+/// Safely opens strictly allowlisted Microsoft Store or official Muntin GitHub Release URIs only.
 pub fn safe_open_store_updates_url(url: &str) -> Result<()> {
-    let allowed = matches!(url, "ms-windows-store://downloadsandupdates");
+    let allowed = matches!(
+        url,
+        "ms-windows-store://downloadsandupdates"
+            | "https://github.com/d1same/Muntin/releases/latest"
+    );
     if !allowed
         || url.len() > 256
         || url

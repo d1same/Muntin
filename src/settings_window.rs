@@ -43,12 +43,12 @@ pub enum SettingsEvent {
     ToggleHideNativeIcons,
     ToggleDoubleClickHide,
     ToggleAutoSort,
-    ToggleStartWithWindows,
+    OpenStartupSettings,
     NewPane,
     NewFolderPortal,
     SaveSnapshot,
     CheckUpdates,
-    InstallPendingUpdate,
+    OpenUpdateRelease,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -570,12 +570,12 @@ unsafe fn render_settings(inner: &mut SettingsInner) {
                 brush,
                 palette.text_secondary,
             );
-            let stops = [0.35f32, 0.55, 0.72, 0.88];
+            let stops = [0.20f32, 0.45, 0.70, 0.90];
             let stop_w = (content_r - content_l - 24.0) / 4.0;
             for (i, &op) in stops.iter().enumerate() {
                 let x = content_l + i as f32 * (stop_w + 8.0);
                 let r = rect_f(x, 190.0, x + stop_w, 222.0);
-                let active = (inner.cfg.appearance.opacity - op).abs() < 0.08;
+                let active = (inner.cfg.appearance.opacity - op).abs() < 0.11;
                 draw_pill_button(
                     rt,
                     brush,
@@ -703,15 +703,6 @@ unsafe fn render_settings(inner: &mut SettingsInner) {
                     inner.cfg.behavior.auto_sort_new_desktop_files,
                     SettingsEvent::ToggleAutoSort,
                 ),
-                (
-                    if is_store_managed_updates() {
-                        "Start with Windows (Manage in Windows Startup Apps)"
-                    } else {
-                        "Launch Muntin Automatically at Sign-In"
-                    },
-                    inner.cfg.behavior.start_with_windows,
-                    SettingsEvent::ToggleStartWithWindows,
-                ),
             ];
 
             for (i, (label, on, ev)) in toggles.into_iter().enumerate() {
@@ -735,6 +726,58 @@ unsafe fn render_settings(inner: &mut SettingsInner) {
                     action: HitAction::Event(ev),
                 });
             }
+
+            // Native Windows Startup action row (zero registry hacks — Store & Defender clean)
+            let startup_y = 56.0 + 3.0 * 46.0;
+            let startup_r = rect_f(content_l, startup_y, content_r, startup_y + 40.0);
+            brush.SetColor(&card_bg);
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: startup_r,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                },
+                brush,
+            );
+            draw_text(
+                rt,
+                if is_store_managed_updates() {
+                    "Start with Windows (Windows Startup Apps)"
+                } else {
+                    "Start with Windows (Open Startup Folder)"
+                },
+                &inner.gfx.fmt_ui,
+                &rect_f(
+                    startup_r.left + 14.0,
+                    startup_r.top,
+                    startup_r.right - 96.0,
+                    startup_r.bottom,
+                ),
+                brush,
+                palette.text_primary,
+            );
+            let open_btn = rect_f(
+                startup_r.right - 88.0,
+                startup_r.top + 6.0,
+                startup_r.right - 10.0,
+                startup_r.bottom - 6.0,
+            );
+            draw_pill_button(
+                rt,
+                brush,
+                &inner.gfx.fmt_badge,
+                open_btn,
+                "Open",
+                false,
+                card_hover,
+                accent,
+                palette.border_subtle,
+                palette.text_primary,
+            );
+            inner.hit_zones.push(HitZone {
+                rect: startup_r,
+                action: HitAction::Event(SettingsEvent::OpenStartupSettings),
+            });
 
             draw_text(
                 rt,
@@ -834,7 +877,7 @@ unsafe fn render_settings(inner: &mut SettingsInner) {
             let mode_str = if is_store_managed_updates() {
                 "Distribution: Microsoft Store (MSIX Packaged)"
             } else {
-                "Distribution: Standalone Native Binary (HTTPS + SHA-256 Updater)"
+                "Distribution: Standalone Portable Binary (HTTPS Release Checker)"
             };
             draw_text(
                 rt,
@@ -887,7 +930,7 @@ unsafe fn render_settings(inner: &mut SettingsInner) {
                         brush,
                         &inner.gfx.fmt_badge,
                         inst_btn,
-                        &format!("Install v{ver} (SHA-256)"),
+                        &format!("Download v{ver} on GitHub"),
                         true,
                         card_bg,
                         rgba(0.38, 0.76, 0.58, 1.0),
@@ -896,7 +939,7 @@ unsafe fn render_settings(inner: &mut SettingsInner) {
                     );
                     inner.hit_zones.push(HitZone {
                         rect: inst_btn,
-                        action: HitAction::Event(SettingsEvent::InstallPendingUpdate),
+                        action: HitAction::Event(SettingsEvent::OpenUpdateRelease),
                     });
                 }
             }

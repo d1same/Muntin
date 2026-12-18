@@ -21,14 +21,13 @@ mod win_raii;
 use crate::app::{wakeup_message_id, MuntinApp};
 use crate::config::ConfigStore;
 use crate::desktop::to_wide;
-use crate::installer::{install_standalone, uninstall_standalone};
 use crate::rules::is_reparse_point;
 use crate::win_raii::{ComGuard, OwnedHandle};
 use std::path::PathBuf;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_HIDDEN, FILE_FLAG_DELETE_ON_CLOSE, FILE_GENERIC_WRITE,
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_DELETE_ON_CLOSE, FILE_GENERIC_WRITE,
     FILE_SHARE_NONE, OPEN_ALWAYS,
 };
 use windows::Win32::UI::HiDpi::{
@@ -37,7 +36,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, HWND_BROADCAST};
 
 fn acquire_single_instance_lock(store: &ConfigStore) -> Option<OwnedHandle> {
-    let lock_path = store.data_dir().join(".instance.lock");
+    let lock_path = store.data_dir().join("instance.lock");
     if is_reparse_point(&lock_path) {
         return None;
     }
@@ -49,7 +48,7 @@ fn acquire_single_instance_lock(store: &ConfigStore) -> Option<OwnedHandle> {
             FILE_SHARE_NONE,
             None,
             OPEN_ALWAYS,
-            FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE,
             None,
         )
         .ok()?;
@@ -60,8 +59,6 @@ fn acquire_single_instance_lock(store: &ConfigStore) -> Option<OwnedHandle> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let smoke_test = args.iter().any(|a| a == "--smoke-test");
-    let do_install = args.iter().any(|a| a == "--install");
-    let do_uninstall = args.iter().any(|a| a == "--uninstall");
     let custom_data_dir = args
         .windows(2)
         .find(|w| w[0] == "--data-dir")
@@ -79,32 +76,6 @@ fn main() {
         }
     };
 
-    if do_install {
-        match install_standalone() {
-            Ok(path) => {
-                println!("Installed Muntin to {}", path.display());
-                std::process::exit(0);
-            }
-            Err(e) => {
-                eprintln!("Install failed: {e}");
-                std::process::exit(1);
-            }
-        }
-    }
-
-    if do_uninstall {
-        match uninstall_standalone() {
-            Ok(()) => {
-                println!("Uninstalled Muntin cleanly and restored desktop icons.");
-                std::process::exit(0);
-            }
-            Err(e) => {
-                eprintln!("Uninstall failed: {e}");
-                std::process::exit(1);
-            }
-        }
-    }
-
     let store = match custom_data_dir {
         Some(dir) if smoke_test => ConfigStore::with_dir(dir),
         _ => ConfigStore::default_store(),
@@ -117,7 +88,7 @@ fn main() {
         }
     };
 
-    // Exclusive per-user lockfile inside `%LOCALAPPDATA%\Muntin` avoids global named-mutex squatting.
+    // Exclusive per-user lockfile inside `%LOCALAPPDATA%\Muntin` (normal visible file, deleted on exit).
     let _instance_lock = if !smoke_test {
         match acquire_single_instance_lock(&store) {
             Some(guard) => Some(guard),

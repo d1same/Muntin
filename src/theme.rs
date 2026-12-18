@@ -83,8 +83,13 @@ pub fn resolve_palette(preset: ThemePreset, opacity: f32, accent: AccentTint) ->
         ThemePalette {
             is_dark: true,
             dwm_backdrop: backdrop,
-            surface_bg: rgba(bg_r, bg_g, bg_b, (alpha * 0.84).clamp(0.22, 0.90)),
-            header_bg: rgba(bg_r + 0.03, bg_g + 0.035, bg_b + 0.045, (alpha * 0.65).clamp(0.18, 0.80)),
+            surface_bg: rgba(bg_r, bg_g, bg_b, alpha.clamp(0.16, 0.94)),
+            header_bg: rgba(
+                bg_r + 0.05,
+                bg_g + 0.06,
+                bg_b + 0.07,
+                (alpha * 0.34).clamp(0.08, 0.36),
+            ),
             border_subtle: rgba(1.0, 1.0, 1.0, 0.11),
             text_primary: rgba(0.95, 0.96, 0.98, 0.96),
             text_secondary: rgba(0.75, 0.79, 0.85, 0.82),
@@ -94,8 +99,8 @@ pub fn resolve_palette(preset: ThemePreset, opacity: f32, accent: AccentTint) ->
             pill_bg: rgba(1.0, 1.0, 1.0, 0.09),
             scrollbar_thumb: rgba(1.0, 1.0, 1.0, 0.28),
             drop_ring: rgba(ar, ag, ab, 0.85),
-            // COLORREF is 0x00BBGGRR: soft cool slate hairline
-            dwm_border_colorref: 0x0046_3B34,
+            // COLORREF is 0x00BBGGRR: refined architectural graphite hairline
+            dwm_border_colorref: 0x003D_3834,
         }
     } else {
         let backdrop = if preset == ThemePreset::MicaAdaptive {
@@ -106,8 +111,8 @@ pub fn resolve_palette(preset: ThemePreset, opacity: f32, accent: AccentTint) ->
         ThemePalette {
             is_dark: false,
             dwm_backdrop: backdrop,
-            surface_bg: rgba(0.96, 0.97, 0.985, (alpha * 0.86).clamp(0.32, 0.92)),
-            header_bg: rgba(1.0, 1.0, 1.0, (alpha * 0.68).clamp(0.24, 0.85)),
+            surface_bg: rgba(0.96, 0.97, 0.985, alpha.clamp(0.18, 0.94)),
+            header_bg: rgba(1.0, 1.0, 1.0, (alpha * 0.34).clamp(0.10, 0.38)),
             border_subtle: rgba(0.08, 0.10, 0.15, 0.10),
             text_primary: rgba(0.10, 0.12, 0.16, 0.95),
             text_secondary: rgba(0.30, 0.34, 0.41, 0.84),
@@ -119,6 +124,37 @@ pub fn resolve_palette(preset: ThemePreset, opacity: f32, accent: AccentTint) ->
             drop_ring: rgba(ar, ag, ab, 0.90),
             dwm_border_colorref: 0x00D8_D0C8,
         }
+    }
+}
+
+/// Applies Windows 11 rounded corners, immersive theme, and hairline border for DirectComposition
+/// glass Panes WITHOUT enabling `DWMWA_SYSTEMBACKDROP_TYPE` (which turns opaque gray whenever a
+/// desktop-layer window is unfocused). Per-pixel translucency is rendered directly by DirectComposition.
+pub fn apply_pane_dwm_chrome(hwnd: HWND, palette: &ThemePalette) {
+    unsafe {
+        let dark: BOOL = if palette.is_dark { BOOL(1) } else { BOOL(0) };
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const BOOL as *const _,
+            std::mem::size_of::<BOOL>() as u32,
+        );
+
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            std::mem::size_of_val(&corner) as u32,
+        );
+
+        let border = palette.dwm_border_colorref;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &border as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
     }
 }
 

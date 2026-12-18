@@ -1,48 +1,33 @@
-//! Security-hardened HTTPS in-app updater using native Windows WinHTTP (zero OpenSSL bloat).
+//! Security-hardened HTTPS release update checker using native Windows WinHTTP.
 //!
-//! Trust & security controls:
+//! Trust, Store-policy, & AV hygiene controls:
 //! 1. Compiled out entirely when `--no-default-features` is used for Microsoft Store MSIX builds,
 //!    AND runtime-disabled via `GetCurrentPackageFullName` (`is_packaged_msix()`).
-//! 2. Official release repository is pinned at compile time (`OFFICIAL_UPDATE_REPO`); never read from
-//!    mutable user preference files.
+//! 2. Official release repository is pinned at compile time (`OFFICIAL_UPDATE_REPO`).
 //! 3. Strict HTTPS-only (`WINHTTP_FLAG_SECURE`), TLS 1.2 / 1.3 (fail-closed `WinHttpSetOption`),
 //!    server TLS certificate revocation enabled (`WINHTTP_ENABLE_SSL_REVOCATION`), explicit timeouts,
-//!    manual redirect validation against allowlisted GitHub hosts, and pinned download path prefix.
+//!    and manual redirect validation against allowlisted GitHub hosts.
 //! 4. Strict SemVer monotonicity (`latest > current`, pre-releases rejected) prevents downgrade.
-//! 5. Mandatory constant-time SHA-256 verification against release `SHA256SUMS.txt` (50 MiB cap).
-//! 6. Ancestor reparse-point checks + exclusive `create_new` staging + locked `FILE_SHARE_READ`-only
-//!    file handle held across `WinVerifyTrust(hFile)` (with pinned signer Subject CN) AND `CreateProcessW`.
+//! 5. Never spawns downloaded `.exe` binaries from `%LOCALAPPDATA%` (avoids AV dropper/persistence
+//!    heuristics); instead opens the verified official GitHub Release page in the user's browser.
 
-use crate::error::{MuntinError, Result};
+use crate::error::Result;
 use crate::installer::is_packaged_msix;
-use std::path::{Path, PathBuf};
 
 #[cfg(feature = "standalone-updater")]
 use crate::desktop::to_wide;
 #[cfg(feature = "standalone-updater")]
-use crate::rules::{has_reparse_ancestor, is_reparse_point};
-#[cfg(feature = "standalone-updater")]
-use crate::win_raii::OwnedHandle;
+use crate::error::MuntinError;
 #[cfg(feature = "standalone-updater")]
 use semver::Version;
 #[cfg(feature = "standalone-updater")]
 use serde::Deserialize;
-#[cfg(feature = "standalone-updater")]
+#[cfg(all(test, feature = "standalone-updater"))]
 use sha2::{Digest, Sha256};
-#[cfg(feature = "standalone-updater")]
-use std::fs::{self, OpenOptions};
-#[cfg(feature = "standalone-updater")]
-use std::io::Write;
-#[cfg(feature = "standalone-updater")]
-use uuid::Uuid;
 
 /// Compile-time pinned official GitHub repository (immutable; cannot be hijacked via config.json).
 #[cfg(feature = "standalone-updater")]
 pub const OFFICIAL_UPDATE_REPO: &str = "d1same/Muntin";
-
-/// Compile-time pinned Authenticode publisher Common Name (replace with your EV/OV code-signing cert CN).
-#[cfg(feature = "standalone-updater")]
-const PINNED_PUBLISHER_CN: &str = "MuntinPublisher";
 
 #[cfg(feature = "standalone-updater")]
 const ALLOWED_UPDATE_HOSTS: &[&str] = &[
@@ -56,8 +41,6 @@ const ALLOWED_UPDATE_HOSTS: &[&str] = &[
 const MAX_API_JSON_BYTES: usize = 1024 * 1024; // 1 MiB
 #[cfg(feature = "standalone-updater")]
 const MAX_CHECKSUM_BYTES: usize = 64 * 1024; // 64 KiB
-#[cfg(feature = "standalone-updater")]
-const MAX_BINARY_BYTES: usize = 50 * 1024 * 1024; // 50 MiB
 #[cfg(feature = "standalone-updater")]
 const MAX_REDIRECTS: usize = 4;
 
@@ -77,10 +60,7 @@ pub struct UpdateInfo {
     pub latest_version: String,
     #[cfg(feature = "standalone-updater")]
     pub asset_name: String,
-    #[cfg(feature = "standalone-updater")]
-    pub asset_url: String,
-    #[cfg(feature = "standalone-updater")]
-    pub expected_sha256: String,
+    pub release_page_url: String,
 }
 
 #[derive(Debug, Clone)]
@@ -109,28 +89,6 @@ pub fn check_for_updates() -> Result<UpdateCheckOutcome> {
     #[cfg(not(feature = "standalone-updater"))]
     {
         Ok(UpdateCheckOutcome::StoreManaged)
-    }
-}
-
-/// Downloads an update, verifies SHA-256 + pinned Authenticode publisher under a locked
-/// `FILE_SHARE_READ` handle, and launches the verified staged binary without releasing the lock.
-pub fn download_verify_and_launch_update(info: &UpdateInfo, data_dir: &Path) -> Result<PathBuf> {
-    if is_store_managed_updates() {
-        return Err(MuntinError::Security(
-            "Self-update is disabled in Microsoft Store / MSIX builds".into(),
-        ));
-    }
-
-    #[cfg(feature = "standalone-updater")]
-    {
-        download_verify_and_launch_standalone(info, data_dir)
-    }
-    #[cfg(not(feature = "standalone-updater"))]
-    {
-        let _ = (info, data_dir);
-        Err(MuntinError::Security(
-            "Self-update is compiled out of Microsoft Store builds".into(),
-        ))
     }
 }
 
@@ -185,7 +143,6 @@ fn check_for_updates_standalone() -> Result<UpdateCheckOutcome> {
     let latest = Version::parse(latest_clean)
         .map_err(|e| MuntinError::Update(format!("Invalid release semver tag: {e}")))?;
 
-    // Reject downgrades AND pre-release SemVer tags (e.g. `1.1.0-alpha.1`)
     if !latest.pre.is_empty() || latest <= current {
         return Ok(UpdateCheckOutcome::UpToDate {
             current: current_str.to_string(),
@@ -212,137 +169,25 @@ fn check_for_updates_standalone() -> Result<UpdateCheckOutcome> {
             MuntinError::Security("Release is missing mandatory SHA256SUMS.txt manifest".into())
         })?;
 
-    // Pin both release download URLs strictly to the official repository's release download prefix.
     validate_official_release_download_url(&asset.browser_download_url)?;
     validate_official_release_download_url(&sums_asset.browser_download_url)?;
 
     let sums_bytes = https_get_allowlisted(&sums_asset.browser_download_url, MAX_CHECKSUM_BYTES)?;
     let sums_text = String::from_utf8(sums_bytes)
         .map_err(|_| MuntinError::Security("SHA256SUMS.txt is not valid UTF-8".into()))?;
-    let expected_sha256 = parse_sha256_manifest(&sums_text, &clean_asset_name).ok_or_else(|| {
-        MuntinError::Security(format!(
+    if parse_sha256_manifest(&sums_text, &clean_asset_name).is_none() {
+        return Err(MuntinError::Security(format!(
             "SHA256SUMS.txt does not contain a valid digest for {clean_asset_name}"
-        ))
-    })?;
+        )));
+    }
 
+    let release_page_url = format!("https://github.com/{OFFICIAL_UPDATE_REPO}/releases/latest");
     Ok(UpdateCheckOutcome::Available(UpdateInfo {
         current_version: current_str.to_string(),
         latest_version: latest.to_string(),
         asset_name: clean_asset_name,
-        asset_url: asset.browser_download_url.clone(),
-        expected_sha256,
+        release_page_url,
     }))
-}
-
-#[cfg(feature = "standalone-updater")]
-fn download_verify_and_launch_standalone(info: &UpdateInfo, data_dir: &Path) -> Result<PathBuf> {
-    use windows::core::PCWSTR;
-    use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING,
-    };
-    use windows::Win32::System::Threading::{
-        CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
-    };
-
-    let clean_name = sanitize_asset_filename(&info.asset_name)?;
-    validate_official_release_download_url(&info.asset_url)?;
-    let payload = https_get_allowlisted(&info.asset_url, MAX_BINARY_BYTES)?;
-
-    let actual_hash = sha256_hex(&payload);
-    if !constant_time_eq_hex(&actual_hash, &info.expected_sha256) {
-        return Err(MuntinError::Security(format!(
-            "SHA-256 mismatch for {clean_name}: expected {}, got {actual_hash}",
-            info.expected_sha256
-        )));
-    }
-
-    // Check ancestors BEFORE creating `updates_dir` to block junction redirection.
-    if has_reparse_ancestor(data_dir) {
-        return Err(MuntinError::Security(
-            "Data directory contains a symlink or junction".into(),
-        ));
-    }
-    let updates_dir = data_dir.join("updates");
-    if is_reparse_point(&updates_dir) {
-        return Err(MuntinError::Security(
-            "Updates staging directory must not be a symlink or junction".into(),
-        ));
-    }
-    fs::create_dir_all(&updates_dir)?;
-    if has_reparse_ancestor(&updates_dir) {
-        return Err(MuntinError::Security(
-            "Updates staging path contains a reparse point".into(),
-        ));
-    }
-
-    // Exclusive create_new with random UUID nonce eliminates predictable-path / dangling-symlink attacks.
-    let staged_name = format!(
-        "muntin-{}-{}-{}",
-        info.latest_version,
-        Uuid::new_v4().simple(),
-        clean_name
-    );
-    let staged_path = updates_dir.join(staged_name);
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged_path)?;
-        f.write_all(&payload)?;
-        f.sync_all()?;
-    }
-
-    // Re-open with FILE_SHARE_READ ONLY (blocks concurrent writes/deletes/renames!) and hold the
-    // handle across BOTH WinVerifyTrust(hFile) AND CreateProcessW to eliminate TOCTOU binary swap.
-    let path_w = to_wide(&staged_path.to_string_lossy());
-    let locked_handle = unsafe {
-        let h = CreateFileW(
-            PCWSTR(path_w.as_ptr()),
-            FILE_GENERIC_READ.0,
-            FILE_SHARE_READ,
-            None,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            None,
-        )?;
-        OwnedHandle(h)
-    };
-
-    if !verify_authenticode_and_publisher(&staged_path, locked_handle.0, PINNED_PUBLISHER_CN) {
-        drop(locked_handle);
-        let _ = fs::remove_file(&staged_path);
-        return Err(MuntinError::Security(
-            "Downloaded update failed Authenticode signature or pinned publisher CN verification"
-                .into(),
-        ));
-    }
-
-    let mut cmd_w = to_wide(&format!("\"{}\" --install", staged_path.to_string_lossy()));
-    let si = STARTUPINFOW {
-        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-        ..Default::default()
-    };
-    let mut pi = PROCESS_INFORMATION::default();
-    unsafe {
-        CreateProcessW(
-            PCWSTR(path_w.as_ptr()),
-            windows::core::PWSTR(cmd_w.as_mut_ptr()),
-            None,
-            None,
-            false,
-            PROCESS_CREATION_FLAGS(0),
-            None,
-            PCWSTR::null(),
-            &si,
-            &mut pi,
-        )?;
-        let _ = windows::Win32::Foundation::CloseHandle(pi.hThread);
-        let _ = windows::Win32::Foundation::CloseHandle(pi.hProcess);
-    }
-
-    // `locked_handle` drops here only AFTER CreateProcessW has mapped the verified image section.
-    drop(locked_handle);
-    Ok(staged_path)
 }
 
 /// Validates a URL as strict `https://<allowlisted-host>/<path>` with no credentials, ports, or control chars.
@@ -428,8 +273,8 @@ pub fn sanitize_asset_filename(name: &str) -> Result<String> {
     Ok(name.to_string())
 }
 
-#[cfg(feature = "standalone-updater")]
-pub fn sha256_hex(data: &[u8]) -> String {
+#[cfg(all(test, feature = "standalone-updater"))]
+fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     let mut out = String::with_capacity(64);
     for b in digest {
@@ -439,7 +284,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-#[cfg(feature = "standalone-updater")]
+#[cfg(all(test, feature = "standalone-updater"))]
 fn constant_time_eq_hex(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -451,93 +296,6 @@ fn constant_time_eq_hex(a: &str, b: &str) -> bool {
         diff |= x.to_ascii_lowercase() ^ y.to_ascii_lowercase();
     }
     diff == 0
-}
-
-/// Verifies BOTH Windows Authenticode chain validity (`WinVerifyTrust` using the locked `hFile`)
-/// AND that the leaf signer certificate's Subject Common Name matches `expected_cn`.
-#[cfg(feature = "standalone-updater")]
-fn verify_authenticode_and_publisher(
-    path: &Path,
-    file_handle: windows::Win32::Foundation::HANDLE,
-    expected_cn: &str,
-) -> bool {
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::Security::Cryptography::{
-        CertGetNameStringW, CERT_NAME_ATTR_TYPE, CERT_SIMPLE_NAME_STR,
-    };
-    use windows::Win32::Security::WinTrust::{
-        WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData,
-        WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
-        WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE,
-        WTD_STATEACTION_VERIFY, WTD_UI_NONE,
-    };
-
-    let wide = to_wide(&path.to_string_lossy());
-    let mut file_info = WINTRUST_FILE_INFO {
-        cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
-        pcwszFilePath: PCWSTR(wide.as_ptr()),
-        hFile: file_handle,
-        ..Default::default()
-    };
-    let mut data = WINTRUST_DATA {
-        cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
-        dwUIChoice: WTD_UI_NONE,
-        fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
-        dwUnionChoice: WTD_CHOICE_FILE,
-        Anonymous: WINTRUST_DATA_0 {
-            pFile: &mut file_info,
-        },
-        dwStateAction: WTD_STATEACTION_VERIFY,
-        ..Default::default()
-    };
-    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    let status = unsafe {
-        WinVerifyTrust(
-            HWND::default(),
-            &mut action,
-            &mut data as *mut WINTRUST_DATA as *mut _,
-        )
-    };
-
-    let mut publisher_ok = false;
-    if status == 0 && !data.hWVTStateData.is_invalid() {
-        unsafe {
-            let prov_data = WTHelperProvDataFromStateData(data.hWVTStateData);
-            if !prov_data.is_null() {
-                let signer = WTHelperGetProvSignerFromChain(prov_data, 0, false, 0);
-                if !signer.is_null() {
-                    let cert = WTHelperGetProvCertFromChain(signer, 0);
-                    if !cert.is_null() && !(*cert).pCert.is_null() {
-                        let oid_cn = b"2.5.4.3\0";
-                        let mut name_buf = [0u16; 256];
-                        let len = CertGetNameStringW(
-                            (*cert).pCert,
-                            CERT_NAME_ATTR_TYPE,
-                            0,
-                            Some(oid_cn.as_ptr() as *const _),
-                            Some(&mut name_buf),
-                        );
-                        if len > 1 {
-                            let cn = String::from_utf16_lossy(&name_buf[..(len - 1) as usize]);
-                            publisher_ok = cn == expected_cn;
-                        }
-                        let _ = CERT_SIMPLE_NAME_STR;
-                    }
-                }
-            }
-        }
-    }
-
-    data.dwStateAction = WTD_STATEACTION_CLOSE;
-    unsafe {
-        let _ = WinVerifyTrust(
-            HWND::default(),
-            &mut action,
-            &mut data as *mut WINTRUST_DATA as *mut _,
-        );
-    }
-    status == 0 && publisher_ok
 }
 
 #[cfg(feature = "standalone-updater")]
@@ -575,10 +333,8 @@ fn https_get_allowlisted(initial_url: &str, max_bytes: usize) -> Result<Vec<u8>>
             }
             let session = OwnedHInternet(session_raw);
 
-            // Bounded timeouts prevent hung updater threads (resolve 10s, connect 10s, send 15s, recv 30s)
             WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000)?;
 
-            // Enforce TLS 1.2 + TLS 1.3; fall back explicitly to TLS 1.2 on Windows 10 19041; fail closed otherwise.
             let tls12_13: u32 =
                 WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
             if WinHttpSetOption(
@@ -616,7 +372,6 @@ fn https_get_allowlisted(initial_url: &str, max_bytes: usize) -> Result<Vec<u8>>
             }
             let request = OwnedHInternet(request_raw);
 
-            // Fail closed if automatic redirects cannot be disabled.
             let disable_redir = WINHTTP_DISABLE_REDIRECTS;
             WinHttpSetOption(
                 Some(request.0),
@@ -624,7 +379,6 @@ fn https_get_allowlisted(initial_url: &str, max_bytes: usize) -> Result<Vec<u8>>
                 Some(&disable_redir.to_ne_bytes()),
             )?;
 
-            // Enable TLS server certificate revocation checks (CRL/OCSP).
             let enable_revocation = WINHTTP_ENABLE_SSL_REVOCATION;
             WinHttpSetOption(
                 Some(request.0),
@@ -654,7 +408,6 @@ fn https_get_allowlisted(initial_url: &str, max_bytes: usize) -> Result<Vec<u8>>
             )?;
 
             if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
-                // Two-call dynamic query handles long presigned GitHub/Azure redirect URLs up to 4096 chars.
                 let mut needed_bytes: u32 = 0;
                 let _ = WinHttpQueryHeaders(
                     request.0,

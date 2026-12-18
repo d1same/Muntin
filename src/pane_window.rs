@@ -16,7 +16,7 @@ use crate::renderer::{
     GraphicsContext, HeaderButton, PaneLayoutMetrics, PaneRenderState, PaneRenderer,
 };
 use crate::rules::is_safe_user_path;
-use crate::theme::{apply_dwm_glass, resolve_palette};
+use crate::theme::{apply_pane_dwm_chrome, resolve_palette};
 use crate::win_raii::OwnedHmenu;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -34,16 +34,16 @@ use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDR
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
     GetCursorPos, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, RegisterClassExW,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
-    CS_DBLCLKS, GWLP_USERDATA, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
-    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MINMAXINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    WINDOWPOS, WM_CHAR, WM_CONTEXTMENU, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
-    WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_ACCEPTFILES, WS_EX_TOOLWINDOW, WS_POPUP,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, CS_DBLCLKS,
+    GWLP_USERDATA, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MINMAXINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPOS, WM_CHAR,
+    WM_CONTEXTMENU, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
+    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
 };
 
 const PANE_CLASS_NAME: &str = "MuntinGlassPaneWindow";
@@ -201,10 +201,10 @@ impl PaneWindow {
         let hwnd = unsafe {
             let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
             CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_ACCEPTFILES,
+                WS_EX_TOOLWINDOW | WS_EX_ACCEPTFILES | WS_EX_NOREDIRECTIONBITMAP,
                 PCWSTR(class_w.as_ptr()),
                 PCWSTR(title_w.as_ptr()),
-                WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
                 model.x,
                 model.y,
                 model.width,
@@ -231,7 +231,7 @@ impl PaneWindow {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, inner_ptr as isize);
             DragAcceptFiles(hwnd, true);
             let palette = resolve_palette(appearance.theme, appearance.opacity, model.accent);
-            apply_dwm_glass(hwnd, &palette);
+            apply_pane_dwm_chrome(hwnd, &palette);
             (*inner_ptr)
                 .renderer
                 .resize(model.width.max(1) as u32, initial_h.max(1) as u32);
@@ -272,7 +272,7 @@ impl PaneWindow {
 
             if theme_changed {
                 let palette = resolve_palette(appearance.theme, appearance.opacity, model.accent);
-                apply_dwm_glass(self.hwnd, &palette);
+                apply_pane_dwm_chrome(self.hwnd, &palette);
             }
 
             if roll_changed {

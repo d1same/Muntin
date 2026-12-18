@@ -9,18 +9,30 @@ use crate::theme::{resolve_palette, rgba, ThemePalette};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
     D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
-    D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
-    D2D1_ROUNDED_RECT,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
+    ID2D1HwndRenderTarget, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+    D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES, D2D1_BITMAP_PROPERTIES1,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_ROUNDED_RECT,
+};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_10_0,
+    D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -30,11 +42,23 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_TRIMMING, DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP,
 };
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_UNKNOWN,
+    DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
 
-/// Process-wide device-independent Direct2D & DirectWrite factories.
+/// Process-wide device-independent Direct2D, Direct3D11, DirectComposition & DirectWrite factories.
 pub struct GraphicsContext {
-    pub d2d: ID2D1Factory,
+    pub d2d: ID2D1Factory1,
+    pub d2d_device: ID2D1Device,
+    pub dxgi_device: IDXGIDevice,
+    pub dxgi_factory: IDXGIFactory2,
+    pub dcomp_device: IDCompositionDevice,
     pub fmt_title: IDWriteTextFormat,
     pub fmt_badge: IDWriteTextFormat,
     pub fmt_item: IDWriteTextFormat,
@@ -46,9 +70,48 @@ pub struct GraphicsContext {
 impl GraphicsContext {
     pub fn new() -> Result<Self> {
         unsafe {
-            let d2d: ID2D1Factory =
+            let d2d: ID2D1Factory1 =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+
+            let feature_levels = [
+                D3D_FEATURE_LEVEL_11_1,
+                D3D_FEATURE_LEVEL_11_0,
+                D3D_FEATURE_LEVEL_10_1,
+                D3D_FEATURE_LEVEL_10_0,
+            ];
+            let mut d3d_opt: Option<ID3D11Device> = None;
+            let hw = D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&feature_levels),
+                D3D11_SDK_VERSION,
+                Some(&mut d3d_opt),
+                None,
+                None,
+            );
+            if hw.is_err() || d3d_opt.is_none() {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_WARP,
+                    None,
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    Some(&feature_levels),
+                    D3D11_SDK_VERSION,
+                    Some(&mut d3d_opt),
+                    None,
+                    None,
+                )?;
+            }
+            let d3d_device = d3d_opt.ok_or_else(|| {
+                crate::error::MuntinError::Validation("Failed to initialize D3D11 device".into())
+            })?;
+            let dxgi_device: IDXGIDevice = d3d_device.cast()?;
+            let d2d_device = d2d.CreateDevice(&dxgi_device)?;
+            let dxgi_factory: IDXGIFactory2 = dxgi_device.GetAdapter()?.GetParent()?;
+            let dcomp_device: IDCompositionDevice = DCompositionCreateDevice(&dxgi_device)?;
 
             let fmt_title = make_text_format(
                 &dwrite,
@@ -107,6 +170,10 @@ impl GraphicsContext {
 
             Ok(Self {
                 d2d,
+                d2d_device,
+                dxgi_device,
+                dxgi_factory,
+                dcomp_device,
                 fmt_title,
                 fmt_badge,
                 fmt_item,
@@ -306,9 +373,12 @@ pub struct PaneRenderState<'a> {
     pub peek_active: bool,
 }
 
-/// Per-Pane Direct2D render target + bounded device-dependent bitmap map.
+/// Per-Pane hardware DirectComposition + Direct2D device context with true per-pixel alpha glass.
 pub struct PaneRenderer {
-    target: Option<ID2D1HwndRenderTarget>,
+    target: Option<ID2D1DeviceContext>,
+    swap_chain: Option<IDXGISwapChain1>,
+    dcomp_target: Option<IDCompositionTarget>,
+    dcomp_visual: Option<IDCompositionVisual>,
     brush: Option<ID2D1SolidColorBrush>,
     bitmaps: HashMap<String, ID2D1Bitmap>,
     width: u32,
@@ -319,6 +389,9 @@ impl PaneRenderer {
     pub fn new() -> Self {
         Self {
             target: None,
+            swap_chain: None,
+            dcomp_target: None,
+            dcomp_visual: None,
             brush: None,
             bitmaps: HashMap::new(),
             width: 1,
@@ -327,30 +400,92 @@ impl PaneRenderer {
     }
 
     pub fn discard_resources(&mut self) {
+        if let Some(ref dc) = self.target {
+            unsafe { dc.SetTarget(None) };
+        }
         self.bitmaps.clear();
         self.brush = None;
+        self.dcomp_visual = None;
+        self.dcomp_target = None;
+        self.swap_chain = None;
         self.target = None;
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
-        self.width = width.max(1);
-        self.height = height.max(1);
-        if let Some(ref rt) = self.target {
-            let _ = unsafe {
-                rt.Resize(&D2D_SIZE_U {
-                    width: self.width,
-                    height: self.height,
-                })
-            };
+        let new_w = width.max(1);
+        let new_h = height.max(1);
+        if self.width == new_w && self.height == new_h {
+            return;
+        }
+        self.width = new_w;
+        self.height = new_h;
+        if let (Some(ref dc), Some(ref sc)) = (&self.target, &self.swap_chain) {
+            unsafe {
+                dc.SetTarget(None);
+                if sc
+                    .ResizeBuffers(
+                        0,
+                        self.width,
+                        self.height,
+                        DXGI_FORMAT_UNKNOWN,
+                        DXGI_SWAP_CHAIN_FLAG(0),
+                    )
+                    .is_ok()
+                {
+                    if let Ok(bmp) = create_swapchain_target_bitmap(dc, sc) {
+                        dc.SetTarget(&bmp);
+                    }
+                } else {
+                    self.discard_resources();
+                }
+            }
         }
     }
 
     pub fn ensure_target(&mut self, gfx: &GraphicsContext, hwnd: HWND) -> Result<()> {
         if self.target.is_none() {
-            let rt = gfx.create_hwnd_target(hwnd, self.width, self.height)?;
-            let brush = unsafe { rt.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)? };
-            self.target = Some(rt);
-            self.brush = Some(brush);
+            unsafe {
+                let desc = DXGI_SWAP_CHAIN_DESC1 {
+                    Width: self.width.max(1),
+                    Height: self.height.max(1),
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    Stereo: false.into(),
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    Scaling: DXGI_SCALING_STRETCH,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    Flags: 0,
+                };
+                let sc = gfx.dxgi_factory.CreateSwapChainForComposition(
+                    &gfx.dxgi_device,
+                    &desc,
+                    None,
+                )?;
+                let dc = gfx
+                    .d2d_device
+                    .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+                dc.SetDpi(96.0, 96.0);
+                let target_bmp = create_swapchain_target_bitmap(&dc, &sc)?;
+                dc.SetTarget(&target_bmp);
+
+                let dcomp_target = gfx.dcomp_device.CreateTargetForHwnd(hwnd, true)?;
+                let dcomp_visual = gfx.dcomp_device.CreateVisual()?;
+                dcomp_visual.SetContent(&sc)?;
+                dcomp_target.SetRoot(&dcomp_visual)?;
+                gfx.dcomp_device.Commit()?;
+
+                let brush = dc.CreateSolidColorBrush(&rgba(1.0, 1.0, 1.0, 1.0), None)?;
+                self.target = Some(dc);
+                self.swap_chain = Some(sc);
+                self.dcomp_target = Some(dcomp_target);
+                self.dcomp_visual = Some(dcomp_visual);
+                self.brush = Some(brush);
+            }
         }
         Ok(())
     }
@@ -670,7 +805,8 @@ impl PaneRenderer {
                         );
                         let key = item.path.to_ascii_lowercase();
                         if let Some(bmp) = self.bitmaps.get(&key) {
-                            rt.DrawBitmap(
+                            ID2D1RenderTarget::DrawBitmap(
+                                rt,
                                 bmp,
                                 Some(&icon_rect),
                                 1.0,
@@ -778,10 +914,31 @@ impl PaneRenderer {
                 } else {
                     return Err(e.into());
                 }
+            } else if let Some(ref sc) = self.swap_chain {
+                let _ = sc.Present(0, DXGI_PRESENT(0));
             }
         }
         Ok(())
     }
+}
+
+unsafe fn create_swapchain_target_bitmap(
+    dc: &ID2D1DeviceContext,
+    sc: &IDXGISwapChain1,
+) -> Result<ID2D1Bitmap1> {
+    let surface: IDXGISurface = sc.GetBuffer(0)?;
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        colorContext: std::mem::ManuallyDrop::new(None),
+    };
+    let bmp = dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))?;
+    Ok(bmp)
 }
 
 #[derive(Clone, Copy)]
@@ -794,7 +951,7 @@ enum HeaderIcon {
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_header_vector_btn(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
     rect: D2D_RECT_F,
     icon: HeaderIcon,
@@ -885,7 +1042,7 @@ unsafe fn draw_header_vector_btn(
 }
 
 pub unsafe fn draw_text(
-    rt: &ID2D1HwndRenderTarget,
+    rt: &ID2D1RenderTarget,
     text: &str,
     fmt: &IDWriteTextFormat,
     rect: &D2D_RECT_F,
@@ -904,7 +1061,7 @@ pub unsafe fn draw_text(
     );
 }
 
-fn create_d2d_bitmap(rt: &ID2D1HwndRenderTarget, data: &IconBitmapData) -> Option<ID2D1Bitmap> {
+fn create_d2d_bitmap(rt: &ID2D1RenderTarget, data: &IconBitmapData) -> Option<ID2D1Bitmap> {
     let props = D2D1_BITMAP_PROPERTIES {
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,

@@ -11,7 +11,7 @@ use crate::desktop::{
 };
 use crate::error::Result;
 use crate::icon_cache::IconCache;
-use crate::installer::set_start_with_windows;
+use crate::installer::open_windows_startup_settings;
 use crate::model::{
     AccentTint, AppConfig, LayoutSnapshot, PaneBounds, PaneItem, PaneKind, PaneModel,
     MAX_PANE_HEIGHT, MAX_PANE_WIDTH, MIN_PANE_HEIGHT, MIN_PANE_WIDTH,
@@ -32,8 +32,7 @@ use crate::tray::{
     TRAY_CMD_TOGGLE_HIDE_PANES, TRAY_CMD_TOGGLE_NATIVE_ICONS, WM_TRAY_CALLBACK,
 };
 use crate::updater::{
-    check_for_updates, download_verify_and_launch_update, is_store_managed_updates,
-    UpdateCheckOutcome, UpdateInfo,
+    check_for_updates, is_store_managed_updates, UpdateCheckOutcome, UpdateInfo,
 };
 use crate::watcher::{DirectoryWatcherPool, WatchEvent};
 use std::cell::RefCell;
@@ -118,7 +117,6 @@ enum UpdateThreadMsg {
     Status(String),
     #[cfg(feature = "standalone-updater")]
     Available(UpdateInfo),
-    StagedReady,
 }
 
 struct AppState {
@@ -615,7 +613,7 @@ unsafe fn trigger_update_check(st: &mut AppState) {
         });
 }
 
-unsafe fn trigger_install_pending_update(st: &mut AppState) {
+unsafe fn open_pending_update_release(st: &mut AppState) {
     if is_store_managed_updates() {
         return;
     }
@@ -624,30 +622,12 @@ unsafe fn trigger_install_pending_update(st: &mut AppState) {
     };
     st.settings.set_update_status(
         format!(
-            "Downloading v{} and verifying SHA-256 + pinned publisher...",
+            "Opening official GitHub release page for v{}...",
             info.latest_version
         ),
-        None,
+        Some(info.latest_version.clone()),
     );
-    let data_dir = st.store.data_dir().to_path_buf();
-    let tx = st.update_tx.clone();
-    let ctrl_raw = st.controller_hwnd.0 as usize;
-
-    let _ = std::thread::Builder::new()
-        .name("muntin-updater-install".into())
-        .spawn(move || {
-            let msg = match download_verify_and_launch_update(&info, &data_dir) {
-                Ok(_) => UpdateThreadMsg::StagedReady,
-                Err(e) => UpdateThreadMsg::Status(format!("Update verification blocked: {e}")),
-            };
-            let _ = tx.send(msg);
-            let _ = PostMessageW(
-                HWND(ctrl_raw as *mut _),
-                WM_APP_UPDATE_RESULT,
-                WPARAM(app_msg_token()),
-                LPARAM(0),
-            );
-        });
+    let _ = safe_open_store_updates_url(&info.release_page_url);
 }
 
 unsafe fn save_snapshot(st: &mut AppState, name: String) {
@@ -1008,16 +988,14 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
                     !st.cfg.behavior.auto_sort_new_desktop_files;
                 changed = true;
             }
-            SettingsEvent::ToggleStartWithWindows => {
-                st.cfg.behavior.start_with_windows = !st.cfg.behavior.start_with_windows;
-                let _ = set_start_with_windows(st.cfg.behavior.start_with_windows);
-                changed = true;
+            SettingsEvent::OpenStartupSettings => {
+                let _ = open_windows_startup_settings();
             }
             SettingsEvent::NewPane => create_new_pane(st),
             SettingsEvent::NewFolderPortal => create_new_folder_portal(st),
             SettingsEvent::SaveSnapshot => save_snapshot(st, "Manual Snapshot".to_string()),
             SettingsEvent::CheckUpdates => trigger_update_check(st),
-            SettingsEvent::InstallPendingUpdate => trigger_install_pending_update(st),
+            SettingsEvent::OpenUpdateRelease => open_pending_update_release(st),
         }
     }
 
@@ -1220,17 +1198,12 @@ unsafe extern "system" fn controller_wnd_proc(
                     #[cfg(feature = "standalone-updater")]
                     UpdateThreadMsg::Available(info) => {
                         let status = format!(
-                            "v{} available (current v{}) — {} ready to download & verify",
+                            "v{} available (current v{}) — {} verified on GitHub Releases",
                             info.latest_version, info.current_version, info.asset_name
                         );
                         let ver = info.latest_version.clone();
                         st.pending_update = Some(info);
                         st.settings.set_update_status(status, Some(ver));
-                    }
-                    UpdateThreadMsg::StagedReady => {
-                        st.settings
-                            .set_update_status("Installer launched — restarting Muntin...".into(), None);
-                        PostQuitMessage(0);
                     }
                 }
             }

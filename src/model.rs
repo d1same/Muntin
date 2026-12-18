@@ -292,24 +292,21 @@ impl Default for AppearanceSettings {
 pub struct BehaviorSettings {
     #[serde(default)]
     pub hide_native_desktop_icons: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub double_click_desktop_quick_hide: bool,
     #[serde(default = "default_true")]
     pub auto_import_desktop: bool,
     #[serde(default = "default_true")]
     pub auto_sort_new_desktop_files: bool,
-    #[serde(default)]
-    pub start_with_windows: bool,
 }
 
 impl Default for BehaviorSettings {
     fn default() -> Self {
         Self {
             hide_native_desktop_icons: false,
-            double_click_desktop_quick_hide: true,
+            double_click_desktop_quick_hide: false,
             auto_import_desktop: true,
             auto_sort_new_desktop_files: true,
-            start_with_windows: false,
         }
     }
 }

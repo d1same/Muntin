@@ -28,12 +28,10 @@
 
 ## Easy Installation & Updates
 
-### Standalone (No Admin Required)
-```powershell
-.\muntin.exe --install      # Installs to %LOCALAPPDATA%\Programs\Muntin + Start Menu + Add/Remove Programs
-.\muntin.exe --uninstall    # Cleanly uninstalls and restores native desktop icons
-```
-Standalone builds include a hardened HTTPS WinHTTP in-app updater (TLS 1.2/1.3 only, explicit GitHub host allowlist, redirect validation, semver downgrade protection, mandatory `SHA256SUMS.txt` verification, and Authenticode check).
+### Standalone Portable (No Admin Required)
+Download `muntin.exe` from GitHub Releases and run it directly — Muntin never self-copies executables or modifies Windows `Run` registry keys.
+- **Start with Windows:** Open **Muntin Studio → Desktop & Panes → Start with Windows (Open)** to place a shortcut in Windows' official Startup folder (`shell:startup`), or use the MSIX package's built-in Startup Apps toggle.
+- **Updates:** Standalone builds include a hardened HTTPS WinHTTP release checker (TLS 1.2/1.3 only, CRL/OCSP revocation check, explicit GitHub host allowlist, semver downgrade protection, and `SHA256SUMS.txt` validation) that opens the verified official GitHub Releases page in your browser.
 
 ### Microsoft Store (MSIX)
 ```powershell
