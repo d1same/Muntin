@@ -9,14 +9,15 @@ use crate::desktop::to_wide;
 use crate::error::Result;
 use crate::icon_cache::IconCache;
 use crate::model::{
-    AccentTint, AppearanceSettings, PaneModel, SortOrder, HEADER_HEIGHT_DIP, MAX_PANE_HEIGHT,
-    MAX_PANE_WIDTH, MIN_PANE_HEIGHT, MIN_PANE_WIDTH,
+    AccentTint, AppearanceSettings, PaneKind, PaneModel, SortOrder, DESKTOP_PIN_HEIGHT,
+    DESKTOP_PIN_WIDTH, HEADER_HEIGHT_DIP, MAX_PANE_HEIGHT, MAX_PANE_WIDTH, MIN_PANE_HEIGHT,
+    MIN_PANE_WIDTH, NEW_ITEMS_PANE_TITLE,
 };
 use crate::renderer::{
     GraphicsContext, HeaderButton, PaneLayoutMetrics, PaneRenderState, PaneRenderer,
 };
 use crate::rules::is_safe_user_path;
-use crate::theme::{apply_pane_dwm_chrome, resolve_palette};
+use crate::theme::{apply_desktop_pin_dwm_chrome, apply_pane_dwm_chrome, resolve_palette};
 use crate::win_raii::OwnedHmenu;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -28,22 +29,22 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTS
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
     GetCursorPos, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, RegisterClassExW,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, CS_DBLCLKS,
-    GWLP_USERDATA, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MINMAXINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN, WINDOWPOS, WM_CHAR,
-    WM_CONTEXTMENU, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SYSCOMMAND, WM_TIMER,
-    WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_ACCEPTFILES,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
+    SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    CS_DBLCLKS, GWLP_USERDATA, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
+    HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW,
+    MF_CHECKED, MF_SEPARATOR, MF_STRING, MINMAXINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    WINDOWPOS, WM_CHAR, WM_CONTEXTMENU, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
+    WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
 };
 
 const PANE_CLASS_NAME: &str = "MuntinGlassPaneWindow";
@@ -56,6 +57,8 @@ const CMD_REVEAL_ITEM: u32 = 1002;
 const CMD_PIN_ITEM: u32 = 1003;
 const CMD_REMOVE_ITEM: u32 = 1004;
 const CMD_PROPS_ITEM: u32 = 1005;
+const CMD_PLACE_ON_DESKTOP: u32 = 1006;
+const CMD_RETURN_TO_PANE: u32 = 1007;
 
 const CMD_TOGGLE_ROLLUP: u32 = 2001;
 const CMD_TOGGLE_LOCK: u32 = 2002;
@@ -74,6 +77,8 @@ pub enum PaneAction {
     RevealItem { path: String },
     ShowProperties { path: String },
     TogglePinItem { pane_id: String, path: String },
+    PlaceOnDesktop { pane_id: String, path: String },
+    ReturnPinToPane { pane_id: String },
     RemoveItem { pane_id: String, path: String },
     FilesDropped { pane_id: String, paths: Vec<String> },
     MovedOrResized {
@@ -121,6 +126,7 @@ struct PaneWindowInner {
     filter_text: String,
     peek_active: bool,
     painting: bool,
+    pin_drag_origin: Option<(i32, i32)>,
     anim: Option<AnimState>,
 }
 
@@ -194,17 +200,30 @@ impl PaneWindow {
             filter_text: String::new(),
             peek_active: false,
             painting: false,
+            pin_drag_origin: None,
             anim: None,
         });
         let inner_ptr = Box::into_raw(inner);
 
+        let is_pin = model.kind == PaneKind::DesktopPin;
+        let ex_style = if is_pin {
+            WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP
+        } else {
+            WS_EX_TOOLWINDOW | WS_EX_ACCEPTFILES | WS_EX_NOREDIRECTIONBITMAP
+        };
+        let style = if is_pin {
+            WS_POPUP | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
+        } else {
+            WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
+        };
+
         let hwnd = unsafe {
             let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
             CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_ACCEPTFILES | WS_EX_NOREDIRECTIONBITMAP,
+                ex_style,
                 PCWSTR(class_w.as_ptr()),
                 PCWSTR(title_w.as_ptr()),
-                WS_POPUP | WS_THICKFRAME | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                style,
                 model.x,
                 model.y,
                 model.width,
@@ -229,9 +248,13 @@ impl PaneWindow {
         unsafe {
             (*inner_ptr).hwnd = hwnd;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, inner_ptr as isize);
-            DragAcceptFiles(hwnd, true);
-            let palette = resolve_palette(appearance.theme, appearance.opacity, model.accent);
-            apply_pane_dwm_chrome(hwnd, &palette);
+            if !is_pin {
+                DragAcceptFiles(hwnd, true);
+                let palette = resolve_palette(appearance.theme, appearance.opacity, model.accent);
+                apply_pane_dwm_chrome(hwnd, &palette);
+            } else {
+                apply_desktop_pin_dwm_chrome(hwnd);
+            }
             (*inner_ptr)
                 .renderer
                 .resize(model.width.max(1) as u32, initial_h.max(1) as u32);
@@ -270,7 +293,7 @@ impl PaneWindow {
             inner.model = model.clone();
             inner.appearance = appearance.clone();
 
-            if theme_changed {
+            if theme_changed && model.kind != PaneKind::DesktopPin {
                 let palette = resolve_palette(appearance.theme, appearance.opacity, model.accent);
                 apply_pane_dwm_chrome(self.hwnd, &palette);
             }
@@ -439,14 +462,21 @@ unsafe extern "system" fn pane_wnd_proc(
                 && (lparam.0 as usize).is_multiple_of(std::mem::align_of::<MINMAXINFO>())
             {
                 let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-                mmi.ptMinTrackSize.x = MIN_PANE_WIDTH;
-                mmi.ptMinTrackSize.y = if inner.model.rolled_up {
-                    HEADER_HEIGHT_DIP as i32
+                if inner.model.kind == PaneKind::DesktopPin {
+                    mmi.ptMinTrackSize.x = DESKTOP_PIN_WIDTH;
+                    mmi.ptMinTrackSize.y = DESKTOP_PIN_HEIGHT;
+                    mmi.ptMaxTrackSize.x = DESKTOP_PIN_WIDTH;
+                    mmi.ptMaxTrackSize.y = DESKTOP_PIN_HEIGHT;
                 } else {
-                    MIN_PANE_HEIGHT
-                };
-                mmi.ptMaxTrackSize.x = MAX_PANE_WIDTH;
-                mmi.ptMaxTrackSize.y = MAX_PANE_HEIGHT;
+                    mmi.ptMinTrackSize.x = MIN_PANE_WIDTH;
+                    mmi.ptMinTrackSize.y = if inner.model.rolled_up {
+                        HEADER_HEIGHT_DIP as i32
+                    } else {
+                        MIN_PANE_HEIGHT
+                    };
+                    mmi.ptMaxTrackSize.x = MAX_PANE_WIDTH;
+                    mmi.ptMaxTrackSize.y = MAX_PANE_HEIGHT;
+                }
             }
             LRESULT(0)
         }
@@ -474,6 +504,9 @@ unsafe extern "system" fn pane_wnd_proc(
         }
 
         WM_NCHITTEST => {
+            if inner.model.kind == PaneKind::DesktopPin {
+                return LRESULT(HTCLIENT as isize);
+            }
             let sx = (lparam.0 & 0xFFFF) as i16 as i32;
             let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut rc = RECT::default();
@@ -537,11 +570,16 @@ unsafe extern "system" fn pane_wnd_proc(
         WM_EXITSIZEMOVE => {
             let mut rc = RECT::default();
             if GetWindowRect(hwnd, &mut rc).is_ok() {
-                let w = (rc.right - rc.left).clamp(MIN_PANE_WIDTH, MAX_PANE_WIDTH);
-                let h = if inner.model.rolled_up && !inner.hover_unfurled {
-                    inner.model.height
+                let (w, h) = if inner.model.kind == PaneKind::DesktopPin {
+                    (DESKTOP_PIN_WIDTH, DESKTOP_PIN_HEIGHT)
                 } else {
-                    (rc.bottom - rc.top).clamp(MIN_PANE_HEIGHT, MAX_PANE_HEIGHT)
+                    let pw = (rc.right - rc.left).clamp(MIN_PANE_WIDTH, MAX_PANE_WIDTH);
+                    let ph = if inner.model.rolled_up && !inner.hover_unfurled {
+                        inner.model.height
+                    } else {
+                        (rc.bottom - rc.top).clamp(MIN_PANE_HEIGHT, MAX_PANE_HEIGHT)
+                    };
+                    (pw, ph)
                 };
                 let (sx, sy) = (inner.snap_fn)(&inner.model.id, rc.left, rc.top, w, h);
                 if sx != rc.left || sy != rc.top {
@@ -591,6 +629,31 @@ unsafe extern "system" fn pane_wnd_proc(
 
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+
+            if inner.model.kind == PaneKind::DesktopPin {
+                if let Some((ox, oy)) = inner.pin_drag_origin {
+                    let left_down = (wparam.0 & 1) != 0;
+                    if left_down && ((x as i32 - ox).abs() > 5 || (y as i32 - oy).abs() > 5) {
+                        inner.pin_drag_origin = None;
+                        let _ = ReleaseCapture();
+                        let _ = SendMessageW(
+                            hwnd,
+                            WM_NCLBUTTONDOWN,
+                            WPARAM(HTCAPTION as usize),
+                            LPARAM(0),
+                        );
+                        return LRESULT(0);
+                    } else if !left_down {
+                        inner.pin_drag_origin = None;
+                    }
+                }
+                if inner.hovered_item != Some(0) {
+                    inner.hovered_item = Some(0);
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                return LRESULT(0);
+            }
+
             let mut cr = RECT::default();
             let _ = GetClientRect(hwnd, &mut cr);
             let count = filtered_indices(inner).len();
@@ -626,6 +689,7 @@ unsafe extern "system" fn pane_wnd_proc(
             inner.header_hovered = false;
             inner.hovered_header_btn = HeaderButton::None;
             inner.hovered_item = None;
+            inner.pin_drag_origin = None;
             if inner.model.rolled_up && inner.hover_unfurled {
                 // Only roll back up if cursor genuinely left the window rect (ignore transient non-client hops)
                 let mut pt = POINT::default();
@@ -648,6 +712,10 @@ unsafe extern "system" fn pane_wnd_proc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            if inner.model.kind == PaneKind::DesktopPin {
+                inner.pin_drag_origin = Some((x as i32, y as i32));
+                return LRESULT(0);
+            }
             let mut cr = RECT::default();
             let _ = GetClientRect(hwnd, &mut cr);
             let metrics = PaneLayoutMetrics::compute(
@@ -679,8 +747,17 @@ unsafe extern "system" fn pane_wnd_proc(
         }
 
         WM_LBUTTONUP => {
+            inner.pin_drag_origin = None;
             // Single click on an item launches cleanly in Peek mode, double-click launches normally
             if inner.peek_active {
+                if inner.model.kind == PaneKind::DesktopPin {
+                    if let Some(item) = inner.model.items.first() {
+                        inner.on_action.borrow_mut().push(PaneAction::OpenItem {
+                            path: item.path.clone(),
+                        });
+                    }
+                    return LRESULT(0);
+                }
                 let x = (lparam.0 & 0xFFFF) as i16 as f32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
                 if let Some(path) = hit_test_filtered_path(hwnd, inner, x, y) {
@@ -694,6 +771,15 @@ unsafe extern "system" fn pane_wnd_proc(
         }
 
         WM_LBUTTONDBLCLK => {
+            inner.pin_drag_origin = None;
+            if inner.model.kind == PaneKind::DesktopPin {
+                if let Some(item) = inner.model.items.first() {
+                    inner.on_action.borrow_mut().push(PaneAction::OpenItem {
+                        path: item.path.clone(),
+                    });
+                }
+                return LRESULT(0);
+            }
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             if y < HEADER_HEIGHT_DIP {
@@ -710,6 +796,10 @@ unsafe extern "system" fn pane_wnd_proc(
         }
 
         WM_RBUTTONUP | WM_CONTEXTMENU => {
+            if inner.model.kind == PaneKind::DesktopPin {
+                show_desktop_pin_context_menu(hwnd, inner);
+                return LRESULT(0);
+            }
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let mut rc = RECT::default();
@@ -927,9 +1017,14 @@ unsafe fn show_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner, path: 
         CMD_PIN_ITEM,
         if is_pinned { "Unpin from Top" } else { "Pin to Top" },
     );
+    append_item(
+        menu.0,
+        CMD_PLACE_ON_DESKTOP,
+        "Place on Desktop (Outside Panes)",
+    );
     let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
     append_item(menu.0, CMD_PROPS_ITEM, "Properties");
-    if inner.model.kind == crate::model::PaneKind::VirtualGroup {
+    if inner.model.kind == PaneKind::VirtualGroup {
         let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
         append_item(menu.0, CMD_REMOVE_ITEM, "Remove from Pane (Keeps File)");
     }
@@ -961,6 +1056,13 @@ unsafe fn show_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner, path: 
                 pane_id: inner.model.id.clone(),
                 path: path.to_string(),
             }),
+        CMD_PLACE_ON_DESKTOP => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::PlaceOnDesktop {
+                pane_id: inner.model.id.clone(),
+                path: path.to_string(),
+            }),
         CMD_PROPS_ITEM => inner
             .on_action
             .borrow_mut()
@@ -970,6 +1072,66 @@ unsafe fn show_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner, path: 
         CMD_REMOVE_ITEM => inner.on_action.borrow_mut().push(PaneAction::RemoveItem {
             pane_id: inner.model.id.clone(),
             path: path.to_string(),
+        }),
+        _ => {}
+    }
+}
+
+unsafe fn show_desktop_pin_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) {
+    let Some(item) = inner.model.items.first().cloned() else {
+        return;
+    };
+    let Ok(hmenu) = CreatePopupMenu() else {
+        return;
+    };
+    let menu = OwnedHmenu(hmenu);
+
+    append_item(menu.0, CMD_OPEN_ITEM, "Open");
+    append_item(
+        menu.0,
+        CMD_RETURN_TO_PANE,
+        &format!("Move Back to \"{NEW_ITEMS_PANE_TITLE}\" Pane"),
+    );
+    append_item(menu.0, CMD_REVEAL_ITEM, "Open File Location");
+    let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
+    append_item(menu.0, CMD_PROPS_ITEM, "Properties");
+    let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
+    append_item(menu.0, CMD_DELETE_PANE, "Remove from Desktop (Keeps File)");
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let cmd = TrackPopupMenu(
+        menu.0,
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    )
+    .0 as u32;
+
+    match cmd {
+        CMD_OPEN_ITEM => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::OpenItem { path: item.path }),
+        CMD_RETURN_TO_PANE => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::ReturnPinToPane {
+                pane_id: inner.model.id.clone(),
+            }),
+        CMD_REVEAL_ITEM => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::RevealItem { path: item.path }),
+        CMD_PROPS_ITEM => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::ShowProperties { path: item.path }),
+        CMD_DELETE_PANE => inner.on_action.borrow_mut().push(PaneAction::DeletePane {
+            pane_id: inner.model.id.clone(),
         }),
         _ => {}
     }

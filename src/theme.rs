@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
     DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND,
+    DWMWCP_DONOTROUND, DWMWCP_ROUND,
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Controls::MARGINS;
@@ -124,6 +124,27 @@ pub fn resolve_palette(preset: ThemePreset, opacity: f32, accent: AccentTint) ->
             drop_ring: rgba(ar, ag, ab, 0.90),
             dwm_border_colorref: 0x00D8_D0C8,
         }
+    }
+}
+
+/// Removes all DWM borders and shadows for frameless pinned desktop icons (`PaneKind::DesktopPin`).
+pub fn apply_desktop_pin_dwm_chrome(hwnd: HWND) {
+    unsafe {
+        let corner = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            std::mem::size_of_val(&corner) as u32,
+        );
+        // DWMWA_COLOR_NONE = 0xFFFFFFFE removes the 1px DWM border completely
+        let no_border: u32 = 0xFFFF_FFFE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR,
+            &no_border as *const u32 as *const _,
+            std::mem::size_of::<u32>() as u32,
+        );
     }
 }
 

@@ -2,7 +2,7 @@
 //! Event-driven architecture (zero polling timers at rest): every action, file watcher event,
 //! hotkey, tray menu command, and async update check wakes the controller via Win32 messages.
 
-use crate::config::{ConfigStore, MAX_ITEMS_PER_PANE};
+use crate::config::{ConfigStore, MAX_ITEMS_PER_PANE, MAX_PANES};
 use crate::desktop::{
     are_native_desktop_icons_visible, collect_diagnostics, is_desktop_shell_hwnd,
     monitor_topology_signature, pick_file_dialog, pick_folder_dialog, primary_work_area,
@@ -14,14 +14,15 @@ use crate::icon_cache::IconCache;
 use crate::installer::open_windows_startup_settings;
 use crate::model::{
     AccentTint, AppConfig, LayoutSnapshot, PaneBounds, PaneItem, PaneKind, PaneModel,
-    MAX_PANE_HEIGHT, MAX_PANE_WIDTH, MIN_PANE_HEIGHT, MIN_PANE_WIDTH,
+    DESKTOP_PIN_HEIGHT, DESKTOP_PIN_WIDTH, MAX_PANE_HEIGHT, MAX_PANE_WIDTH, MIN_PANE_HEIGHT,
+    MIN_PANE_WIDTH,
 };
 use crate::pane_window::{PaneAction, PaneWindow, SnapBoundsFn};
 use crate::renderer::GraphicsContext;
 use crate::rules::{
-    build_starter_panes, desktop_directories, friendly_display_name, has_reparse_ancestor,
-    is_reparse_point, is_safe_user_path, refresh_portal_pane, route_new_desktop_items,
-    scan_directory_items, snap_pane_position, sort_items,
+    build_starter_panes, desktop_directories, ensure_new_items_pane, friendly_display_name,
+    has_reparse_ancestor, is_reparse_point, is_safe_user_path, refresh_portal_pane,
+    route_new_desktop_items, scan_directory_items, snap_pane_position, sort_items,
 };
 use crate::search_overlay::SearchOverlay;
 use crate::settings_window::{SettingsEvent, SettingsWindow};
@@ -142,6 +143,8 @@ struct AppState {
     mouse_hook: Option<HHOOK>,
     last_monitor_sig: String,
     dirty_config: bool,
+    headless_smoke: bool,
+    hid_native_icons_this_session: bool,
 }
 
 impl MuntinApp {
@@ -149,8 +152,9 @@ impl MuntinApp {
         register_controller_class()?;
 
         let mut cfg = store.load().unwrap_or_default();
+        let work_area = primary_work_area();
         if !cfg.first_run_completed && cfg.panes.is_empty() {
-            let (wx, wy, ww, wh) = primary_work_area();
+            let (wx, wy, ww, wh) = work_area;
             cfg.panes = build_starter_panes(&cfg, wx, wy, ww, wh);
             cfg.first_run_completed = true;
             let _ = store.save(&cfg);
@@ -159,6 +163,10 @@ impl MuntinApp {
                 if pane.kind == PaneKind::FolderPortal {
                     refresh_portal_pane(pane);
                 }
+            }
+            let routed = route_new_desktop_items(&mut cfg, work_area);
+            if !routed.is_empty() {
+                let _ = store.save(&cfg);
             }
         }
 
@@ -224,6 +232,8 @@ impl MuntinApp {
             mouse_hook: None,
             last_monitor_sig: monitor_topology_signature(),
             dirty_config: false,
+            headless_smoke,
+            hid_native_icons_this_session: false,
         });
         let state_ptr = Box::into_raw(state);
 
@@ -235,8 +245,10 @@ impl MuntinApp {
                 register_hotkeys(controller_hwnd);
                 sync_mouse_hook(st);
                 rebuild_watchers(st);
-                if st.cfg.behavior.hide_native_desktop_icons {
-                    let _ = set_native_desktop_icons_visible(false);
+                if st.cfg.behavior.hide_native_desktop_icons
+                    && set_native_desktop_icons_visible(false)
+                {
+                    st.hid_native_icons_this_session = true;
                 }
             }
         }
@@ -340,6 +352,9 @@ impl Drop for MuntinApp {
                 }
                 unregister_hotkeys(self.controller_hwnd);
                 st.watchers.stop_all();
+                if !st.headless_smoke && st.hid_native_icons_this_session {
+                    let _ = set_native_desktop_icons_visible(true);
+                }
                 if st.dirty_config {
                     let _ = st.store.save(&st.cfg);
                 }
@@ -679,9 +694,15 @@ unsafe fn restore_snapshot_by_sig_or_latest(st: &mut AppState, sig: Option<&str>
         if let Some(b) = snap.bounds.get(&pane.id) {
             pane.x = b.x.clamp(-16384, 16384);
             pane.y = b.y.clamp(-16384, 16384);
-            pane.width = b.width.clamp(MIN_PANE_WIDTH, MAX_PANE_WIDTH);
-            pane.height = b.height.clamp(MIN_PANE_HEIGHT, MAX_PANE_HEIGHT);
-            pane.rolled_up = b.rolled_up;
+            if pane.kind == PaneKind::DesktopPin {
+                pane.width = DESKTOP_PIN_WIDTH;
+                pane.height = DESKTOP_PIN_HEIGHT;
+                pane.rolled_up = false;
+            } else {
+                pane.width = b.width.clamp(MIN_PANE_WIDTH, MAX_PANE_WIDTH);
+                pane.height = b.height.clamp(MIN_PANE_HEIGHT, MAX_PANE_HEIGHT);
+                pane.rolled_up = b.rolled_up;
+            }
             if let Some(win) = st.panes.get(&pane.id) {
                 win.sync_model(pane, &st.cfg.appearance);
             }
@@ -787,6 +808,89 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
                     sort_items(&mut pane.items, pane.sort_order);
                     if let Some(win) = st.panes.get(&pane_id) {
                         win.sync_model(pane, &st.cfg.appearance);
+                    }
+                    changed = true;
+                }
+            }
+            PaneAction::PlaceOnDesktop { pane_id, path } => {
+                let already_pinned = st.cfg.panes.iter().any(|p| {
+                    p.kind == PaneKind::DesktopPin
+                        && p.items.iter().any(|i| i.path.eq_ignore_ascii_case(&path))
+                });
+                let picked_item = st
+                    .cfg
+                    .panes
+                    .iter()
+                    .find(|p| p.id == pane_id)
+                    .and_then(|p| {
+                        p.items
+                            .iter()
+                            .find(|i| i.path.eq_ignore_ascii_case(&path))
+                            .cloned()
+                    });
+                if let Some(item) = picked_item {
+                    if let Some(src_pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                        if src_pane.kind == PaneKind::VirtualGroup {
+                            src_pane
+                                .items
+                                .retain(|i| !i.path.eq_ignore_ascii_case(&path));
+                            if let Some(win) = st.panes.get(&pane_id) {
+                                win.sync_model(src_pane, &st.cfg.appearance);
+                            }
+                            changed = true;
+                        }
+                    }
+                    if !already_pinned && st.cfg.panes.len() < MAX_PANES {
+                        let (wx, wy, ww, wh) = primary_work_area();
+                        let pin_count = st
+                            .cfg
+                            .panes
+                            .iter()
+                            .filter(|p| {
+                                p.kind == PaneKind::DesktopPin && p.page == st.cfg.active_page
+                            })
+                            .count() as i32;
+                        let rows_per_col = ((wh - 48) / (DESKTOP_PIN_HEIGHT + 12)).max(1);
+                        let col = pin_count / rows_per_col;
+                        let row = pin_count % rows_per_col;
+                        let x = (wx + ww - DESKTOP_PIN_WIDTH - 24 - col * (DESKTOP_PIN_WIDTH + 12))
+                            .max(wx + 12);
+                        let y = wy + 24 + row * (DESKTOP_PIN_HEIGHT + 12);
+
+                        let mut pin_pane = PaneModel::new_desktop_pin(item, x, y);
+                        pin_pane.page = st.cfg.active_page;
+                        let new_id = pin_pane.id.clone();
+                        st.cfg.panes.push(pin_pane);
+                        sync_or_spawn_panes(st, &[new_id]);
+                        changed = true;
+                    }
+                }
+            }
+            PaneAction::ReturnPinToPane { pane_id } => {
+                let pin_item = st
+                    .cfg
+                    .panes
+                    .iter()
+                    .find(|p| p.id == pane_id && p.kind == PaneKind::DesktopPin)
+                    .and_then(|p| p.items.first().cloned());
+                if let Some(item) = pin_item {
+                    st.panes.remove(&pane_id);
+                    st.cfg.panes.retain(|p| p.id != pane_id);
+                    if let Some(idx) = ensure_new_items_pane(&mut st.cfg, primary_work_area()) {
+                        let target_id = {
+                            let target = &mut st.cfg.panes[idx];
+                            if !target
+                                .items
+                                .iter()
+                                .any(|i| i.path.eq_ignore_ascii_case(&item.path))
+                                && target.items.len() < MAX_ITEMS_PER_PANE
+                            {
+                                target.items.push(item);
+                                sort_items(&mut target.items, target.sort_order);
+                            }
+                            target.id.clone()
+                        };
+                        sync_or_spawn_panes(st, &[target_id]);
                     }
                     changed = true;
                 }
@@ -974,7 +1078,10 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
             SettingsEvent::ToggleHideNativeIcons => {
                 st.cfg.behavior.hide_native_desktop_icons =
                     !st.cfg.behavior.hide_native_desktop_icons;
-                let _ = set_native_desktop_icons_visible(!st.cfg.behavior.hide_native_desktop_icons);
+                let hide = st.cfg.behavior.hide_native_desktop_icons;
+                if set_native_desktop_icons_visible(!hide) {
+                    st.hid_native_icons_this_session = hide;
+                }
                 changed = true;
             }
             SettingsEvent::ToggleDoubleClickHide => {
@@ -983,9 +1090,8 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
                 sync_mouse_hook(st);
                 changed = true;
             }
-            SettingsEvent::ToggleAutoSort => {
-                st.cfg.behavior.auto_sort_new_desktop_files =
-                    !st.cfg.behavior.auto_sort_new_desktop_files;
+            SettingsEvent::ToggleRouteNewToInbox => {
+                st.cfg.behavior.route_new_to_inbox = !st.cfg.behavior.route_new_to_inbox;
                 changed = true;
             }
             SettingsEvent::OpenStartupSettings => {
@@ -1012,6 +1118,36 @@ unsafe fn resync_all_panes(st: &AppState) {
     }
 }
 
+/// Syncs modified Panes and immediately spawns live `PaneWindow`s for newly auto-created ones
+/// (such as `"New Items"` or newly created `DesktopPin`s).
+unsafe fn sync_or_spawn_panes(st: &mut AppState, pane_ids: &[String]) {
+    for id in pane_ids {
+        let Some(pane) = st.cfg.panes.iter().find(|p| &p.id == id).cloned() else {
+            continue;
+        };
+        if let Some(win) = st.panes.get(id) {
+            win.sync_model(&pane, &st.cfg.appearance);
+        } else {
+            let snap = build_snap_closure(&st.cfg);
+            if let Ok(win) = PaneWindow::create(
+                pane.clone(),
+                st.cfg.appearance.clone(),
+                Rc::clone(&st.gfx),
+                Rc::clone(&st.icon_cache),
+                Rc::clone(&st.pane_actions),
+                snap,
+            ) {
+                let show = !st.cfg.panes_hidden && pane.page == st.cfg.active_page;
+                win.set_visible(show);
+                if show {
+                    win.set_peek(st.peek_active);
+                }
+                st.panes.insert(pane.id, win);
+            }
+        }
+    }
+}
+
 unsafe fn handle_tray_command(st: &mut AppState, cmd: u32) {
     match cmd {
         TRAY_CMD_NEW_PANE => create_new_pane(st),
@@ -1031,22 +1167,18 @@ unsafe fn handle_tray_command(st: &mut AppState, cmd: u32) {
         }
         TRAY_CMD_TOGGLE_NATIVE_ICONS => {
             let currently_visible = are_native_desktop_icons_visible().unwrap_or(true);
-            let _ = set_native_desktop_icons_visible(!currently_visible);
-            st.cfg.behavior.hide_native_desktop_icons = currently_visible;
+            let hide_next = currently_visible;
+            if set_native_desktop_icons_visible(!hide_next) {
+                st.hid_native_icons_this_session = hide_next;
+            }
+            st.cfg.behavior.hide_native_desktop_icons = hide_next;
             save_config_now(st);
         }
         TRAY_CMD_SAVE_SNAPSHOT => save_snapshot(st, "Manual Snapshot".to_string()),
         TRAY_CMD_RESTORE_SNAPSHOT => restore_snapshot_by_sig_or_latest(st, None),
         TRAY_CMD_REIMPORT_DESKTOP => {
-            let touched = route_new_desktop_items(&mut st.cfg);
-            for id in touched {
-                if let (Some(pane), Some(win)) = (
-                    st.cfg.panes.iter().find(|p| p.id == id),
-                    st.panes.get(&id),
-                ) {
-                    win.sync_model(pane, &st.cfg.appearance);
-                }
-            }
+            let touched = route_new_desktop_items(&mut st.cfg, primary_work_area());
+            sync_or_spawn_panes(st, &touched);
             save_config_now(st);
         }
         TRAY_CMD_SETTINGS => st
@@ -1158,14 +1290,9 @@ unsafe extern "system" fn controller_wnd_proc(
             while let Ok(ev) = st.watch_rx.try_recv() {
                 match ev {
                     WatchEvent::DesktopChanged => {
-                        let touched = route_new_desktop_items(&mut st.cfg);
-                        for id in touched {
-                            if let (Some(pane), Some(win)) = (
-                                st.cfg.panes.iter().find(|p| p.id == id),
-                                st.panes.get(&id),
-                            ) {
-                                win.sync_model(pane, &st.cfg.appearance);
-                            }
+                        let touched = route_new_desktop_items(&mut st.cfg, primary_work_area());
+                        if !touched.is_empty() {
+                            sync_or_spawn_panes(st, &touched);
                             changed = true;
                         }
                     }

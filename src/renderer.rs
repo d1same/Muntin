@@ -534,7 +534,35 @@ impl PaneRenderer {
 
         // Preload visible icons into Direct2D bitmaps before BeginDraw.
         // Never hold `icon_cache.borrow_mut()` across COM shell extraction (STA COM can re-enter WM_PAINT).
-        if !state.visually_rolled && h > HEADER_HEIGHT_DIP + 16.0 {
+        if state.pane.kind == PaneKind::DesktopPin {
+            if let Some(item) = state.pane.items.first() {
+                let key = item.path.to_ascii_lowercase();
+                if !self.bitmaps.contains_key(&key) {
+                    let cached = icon_cache
+                        .try_borrow_mut()
+                        .ok()
+                        .and_then(|mut c| c.get_cached(&item.path));
+                    let data = match cached {
+                        Some(d) => Some(d),
+                        None => {
+                            let extracted =
+                                extract_shell_icon_bgra(&item.path, ICON_PIXEL_SIZE).map(Arc::new);
+                            if let Some(ref arc) = extracted {
+                                if let Ok(mut c) = icon_cache.try_borrow_mut() {
+                                    c.insert(&item.path, Arc::clone(arc));
+                                }
+                            }
+                            extracted
+                        }
+                    };
+                    if let (Some(ref rt), Some(d)) = (&self.target, data) {
+                        if let Some(bmp) = create_d2d_bitmap(rt, &d) {
+                            self.bitmaps.insert(key, bmp);
+                        }
+                    }
+                }
+            }
+        } else if !state.visually_rolled && h > HEADER_HEIGHT_DIP + 16.0 {
             let mut missing_paths: Vec<(String, String)> = Vec::new();
             for (vis_idx, item) in filtered.iter().enumerate() {
                 let r = metrics.item_rect(vis_idx, state.scroll_y);
@@ -593,6 +621,88 @@ impl PaneRenderer {
 
         unsafe {
             rt.BeginDraw();
+
+            if state.pane.kind == PaneKind::DesktopPin {
+                // 100% transparent frameless desktop icon surface — zero box or header bar.
+                rt.Clear(Some(&rgba(0.0, 0.0, 0.0, 0.0)));
+                if let Some(item) = state.pane.items.first() {
+                    if state.hovered_item.is_some() || state.peek_active {
+                        let card = rect_f(3.0, 3.0, (w - 3.0).max(4.0), (h - 3.0).max(4.0));
+                        brush.SetColor(&rgba(0.08, 0.10, 0.14, 0.42));
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: card,
+                                radiusX: 10.0,
+                                radiusY: 10.0,
+                            },
+                            brush,
+                        );
+                        brush.SetColor(&rgba(1.0, 1.0, 1.0, 0.24));
+                        rt.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: card,
+                                radiusX: 10.0,
+                                radiusY: 10.0,
+                            },
+                            brush,
+                            1.0,
+                            None,
+                        );
+                    }
+                    let icon_sz = 44.0f32;
+                    let icon_left = ((w - icon_sz) * 0.5).max(4.0);
+                    let icon_top = 10.0f32;
+                    let icon_rect = rect_f(icon_left, icon_top, icon_left + icon_sz, icon_top + icon_sz);
+                    let key = item.path.to_ascii_lowercase();
+                    if let Some(bmp) = self.bitmaps.get(&key) {
+                        ID2D1RenderTarget::DrawBitmap(
+                            rt,
+                            bmp,
+                            Some(&icon_rect),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                    // High-contrast label with soft dark drop shadow for legibility on any wallpaper
+                    let label_rect = rect_f(4.0, icon_top + icon_sz + 4.0, (w - 4.0).max(8.0), (h - 4.0).max(16.0));
+                    let shadow_rect = rect_f(
+                        label_rect.left + 1.0,
+                        label_rect.top + 1.0,
+                        label_rect.right + 1.0,
+                        label_rect.bottom + 1.0,
+                    );
+                    draw_text(
+                        rt,
+                        &item.display_name,
+                        &gfx.fmt_item,
+                        &shadow_rect,
+                        brush,
+                        rgba(0.0, 0.0, 0.0, 0.82),
+                    );
+                    draw_text(
+                        rt,
+                        &item.display_name,
+                        &gfx.fmt_item,
+                        &label_rect,
+                        brush,
+                        rgba(0.98, 0.99, 1.0, 0.98),
+                    );
+                }
+
+                let hr = rt.EndDraw(None, None);
+                if let Err(e) = hr {
+                    if e.code() == D2DERR_RECREATE_TARGET {
+                        self.discard_resources();
+                    } else {
+                        return Err(e.into());
+                    }
+                } else if let Some(ref sc) = self.swap_chain {
+                    let _ = sc.Present(0, DXGI_PRESENT(0));
+                }
+                return Ok(());
+            }
+
             rt.Clear(Some(&palette.surface_bg));
 
             // Header translucent band

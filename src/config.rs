@@ -1,7 +1,7 @@
 use crate::error::{MuntinError, Result};
 use crate::model::{
-    AppConfig, PaneKind, PaneModel, CONFIG_SCHEMA_VERSION, MAX_PANE_HEIGHT, MAX_PANE_WIDTH,
-    MIN_PANE_HEIGHT, MIN_PANE_WIDTH,
+    AppConfig, PaneKind, PaneModel, CONFIG_SCHEMA_VERSION, DESKTOP_PIN_HEIGHT, DESKTOP_PIN_WIDTH,
+    MAX_PANE_HEIGHT, MAX_PANE_WIDTH, MIN_PANE_HEIGHT, MIN_PANE_WIDTH,
 };
 use crate::rules::{has_reparse_ancestor, is_reparse_point, is_safe_user_path};
 use std::fs::{self, File, OpenOptions};
@@ -127,6 +127,12 @@ impl ConfigStore {
 }
 
 pub fn sanitize_config(cfg: &mut AppConfig) {
+    // One-time v1 -> v2 migration: clean desktop by default (hide raw desktop icons)
+    // and route all new desktop items / installed apps into the "New Items" Pane.
+    if cfg.schema_version < 2 {
+        cfg.behavior.hide_native_desktop_icons = true;
+        cfg.behavior.route_new_to_inbox = true;
+    }
     cfg.schema_version = CONFIG_SCHEMA_VERSION;
     if cfg.pages.is_empty() {
         cfg.pages = vec!["Main".to_string()];
@@ -159,6 +165,8 @@ pub fn sanitize_config(cfg: &mut AppConfig) {
     for pane in &mut cfg.panes {
         sanitize_pane(pane, cfg.pages.len());
     }
+    cfg.panes
+        .retain(|p| !(p.kind == PaneKind::DesktopPin && p.items.is_empty()));
 
     cfg.rules.truncate(MAX_RULES);
     for rule in &mut cfg.rules {
@@ -244,8 +252,14 @@ fn sanitize_pane(pane: &mut PaneModel, page_count: usize) {
     if pane.title.is_empty() {
         pane.title = "Pane".to_string();
     }
-    pane.width = pane.width.clamp(MIN_PANE_WIDTH, MAX_PANE_WIDTH);
-    pane.height = pane.height.clamp(MIN_PANE_HEIGHT, MAX_PANE_HEIGHT);
+    if pane.kind == PaneKind::DesktopPin {
+        pane.width = DESKTOP_PIN_WIDTH;
+        pane.height = DESKTOP_PIN_HEIGHT;
+        pane.rolled_up = false;
+    } else {
+        pane.width = pane.width.clamp(MIN_PANE_WIDTH, MAX_PANE_WIDTH);
+        pane.height = pane.height.clamp(MIN_PANE_HEIGHT, MAX_PANE_HEIGHT);
+    }
     pane.x = pane.x.clamp(-16384, 16384);
     pane.y = pane.y.clamp(-16384, 16384);
     if pane.page >= page_count {
@@ -266,7 +280,11 @@ fn sanitize_pane(pane: &mut PaneModel, page_count: usize) {
         pane.portal_path = None;
     }
 
-    pane.items.truncate(MAX_ITEMS_PER_PANE);
+    if pane.kind == PaneKind::DesktopPin {
+        pane.items.truncate(1);
+    } else {
+        pane.items.truncate(MAX_ITEMS_PER_PANE);
+    }
     pane.items.retain(|item| is_safe_user_path(&item.path));
     for item in &mut pane.items {
         item.display_name = item

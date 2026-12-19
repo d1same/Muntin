@@ -42,7 +42,7 @@ pub enum SettingsEvent {
     ToggleItemCounts,
     ToggleHideNativeIcons,
     ToggleDoubleClickHide,
-    ToggleAutoSort,
+    ToggleRouteNewToInbox,
     OpenStartupSettings,
     NewPane,
     NewFolderPortal,
@@ -689,19 +689,19 @@ unsafe fn render_settings(inner: &mut SettingsInner) {
 
             let toggles = [
                 (
-                    "Hide Native Windows Desktop Icons (100% Reversible)",
+                    "Keep Desktop Clean (Hide Raw Windows Desktop Icons)",
                     inner.cfg.behavior.hide_native_desktop_icons,
                     SettingsEvent::ToggleHideNativeIcons,
+                ),
+                (
+                    "Send New Desktop Items & Apps to \"New Items\" Pane",
+                    inner.cfg.behavior.route_new_to_inbox,
+                    SettingsEvent::ToggleRouteNewToInbox,
                 ),
                 (
                     "Double-Click Empty Desktop to Quick-Hide Panes",
                     inner.cfg.behavior.double_click_desktop_quick_hide,
                     SettingsEvent::ToggleDoubleClickHide,
-                ),
-                (
-                    "Auto-Sort New Desktop Files into Matching Panes",
-                    inner.cfg.behavior.auto_sort_new_desktop_files,
-                    SettingsEvent::ToggleAutoSort,
                 ),
             ];
 

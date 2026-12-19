@@ -2,13 +2,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+pub const CONFIG_SCHEMA_VERSION: u32 = 2;
 pub const MIN_PANE_WIDTH: i32 = 172;
 pub const MIN_PANE_HEIGHT: i32 = 112;
+pub const DESKTOP_PIN_WIDTH: i32 = 96;
+pub const DESKTOP_PIN_HEIGHT: i32 = 98;
 pub const MAX_PANE_WIDTH: i32 = 2400;
 pub const MAX_PANE_HEIGHT: i32 = 1600;
 pub const HEADER_HEIGHT_DIP: f32 = 38.0;
 pub const SNAP_GRID_PX: i32 = 12;
+pub const NEW_ITEMS_PANE_TITLE: &str = "New Items";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -133,6 +136,8 @@ pub enum PaneKind {
     VirtualGroup,
     /// Live mirror of a real directory on disk.
     FolderPortal,
+    /// Frameless standalone item manually placed onto the desktop via right-click.
+    DesktopPin,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -225,6 +230,25 @@ impl PaneModel {
             sort_order: SortOrder::KindThenName,
         }
     }
+
+    pub fn new_desktop_pin(item: PaneItem, x: i32, y: i32) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            title: item.display_name.clone(),
+            kind: PaneKind::DesktopPin,
+            portal_path: None,
+            items: vec![item],
+            x,
+            y,
+            width: DESKTOP_PIN_WIDTH,
+            height: DESKTOP_PIN_HEIGHT,
+            page: 0,
+            rolled_up: false,
+            locked: false,
+            accent: AccentTint::Slate,
+            sort_order: SortOrder::Manual,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,7 +314,8 @@ impl Default for AppearanceSettings {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BehaviorSettings {
-    #[serde(default)]
+    /// Hide raw Windows desktop icons by default so nothing clutters the desktop outside Panes.
+    #[serde(default = "default_true")]
     pub hide_native_desktop_icons: bool,
     #[serde(default)]
     pub double_click_desktop_quick_hide: bool,
@@ -298,15 +323,20 @@ pub struct BehaviorSettings {
     pub auto_import_desktop: bool,
     #[serde(default = "default_true")]
     pub auto_sort_new_desktop_files: bool,
+    /// When true (default), all newly added desktop files and newly installed app shortcuts
+    /// automatically route into a dedicated "New Items" Pane (created on the fly if missing).
+    #[serde(default = "default_true")]
+    pub route_new_to_inbox: bool,
 }
 
 impl Default for BehaviorSettings {
     fn default() -> Self {
         Self {
-            hide_native_desktop_icons: false,
+            hide_native_desktop_icons: true,
             double_click_desktop_quick_hide: false,
             auto_import_desktop: true,
             auto_sort_new_desktop_files: true,
+            route_new_to_inbox: true,
         }
     }
 }

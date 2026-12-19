@@ -1,6 +1,7 @@
-use crate::config::MAX_ITEMS_PER_PANE;
+use crate::config::{MAX_ITEMS_PER_PANE, MAX_PANES};
 use crate::model::{
-    AccentTint, AppConfig, AutoSortRule, PaneItem, PaneKind, PaneModel, SortOrder, SNAP_GRID_PX,
+    AccentTint, AppConfig, AutoSortRule, PaneItem, PaneKind, PaneModel, SortOrder,
+    NEW_ITEMS_PANE_TITLE, SNAP_GRID_PX,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -382,43 +383,105 @@ pub fn refresh_portal_pane(pane: &mut PaneModel) -> bool {
     changed
 }
 
-/// Routes any newly created Desktop items into matching Panes using active Auto-Sort Rules.
-/// Returns the IDs of Panes that were modified.
-pub fn route_new_desktop_items(cfg: &mut AppConfig) -> Vec<String> {
+/// Finds the existing `"New Items"` Pane or creates one in an open slot on the active page.
+pub fn ensure_new_items_pane(cfg: &mut AppConfig, work_area: (i32, i32, i32, i32)) -> Option<usize> {
+    if let Some(idx) = cfg.panes.iter().position(|p| {
+        p.kind == PaneKind::VirtualGroup && p.title.eq_ignore_ascii_case(NEW_ITEMS_PANE_TITLE)
+    }) {
+        return Some(idx);
+    }
+    if cfg.panes.len() >= MAX_PANES {
+        return None;
+    }
+    let (wx, wy, ww, wh) = work_area;
+    let margin = 24;
+    let gap = 18;
+    let pane_w = 360.min((ww - margin * 2).max(220));
+    let pane_h = 264.min((wh - margin * 2).max(160));
+    let cols = ((ww - margin * 2 + gap) / (pane_w + gap)).max(1) as usize;
+
+    let active_count = cfg
+        .panes
+        .iter()
+        .filter(|p| p.page == cfg.active_page && p.kind != PaneKind::DesktopPin)
+        .count();
+    let col = (active_count % cols) as i32;
+    let row = (active_count / cols) as i32;
+    let x = snap_to_grid(wx + margin + col * (pane_w + gap));
+    let y = snap_to_grid(wy + margin + row * (pane_h + gap)).min((wy + wh - pane_h).max(wy));
+
+    let mut pane = PaneModel::new_virtual(NEW_ITEMS_PANE_TITLE, x, y, pane_w, pane_h);
+    pane.page = cfg.active_page;
+    pane.accent = AccentTint::Amber;
+    cfg.panes.push(pane);
+    Some(cfg.panes.len() - 1)
+}
+
+/// Routes candidate desktop items into Panes.
+/// By default (`route_new_to_inbox == true`), every new desktop item or installed app goes into
+/// the `"New Items"` Pane (auto-created on demand). Items manually pinned on the desktop
+/// (`PaneKind::DesktopPin`) are never pulled back into a Pane.
+pub fn route_candidate_items(
+    cfg: &mut AppConfig,
+    candidates: Vec<PaneItem>,
+    work_area: (i32, i32, i32, i32),
+) -> Vec<String> {
     if !cfg.behavior.auto_sort_new_desktop_files {
         return Vec::new();
     }
-    let existing: HashSet<String> = cfg
+    let mut existing: HashSet<String> = cfg
         .panes
         .iter()
-        .filter(|p| p.kind == PaneKind::VirtualGroup)
+        .filter(|p| matches!(p.kind, PaneKind::VirtualGroup | PaneKind::DesktopPin))
         .flat_map(|p| p.items.iter().map(|i| i.path.to_ascii_lowercase()))
         .collect();
 
     let mut touched = Vec::new();
-    for dir in desktop_directories() {
-        for item in scan_directory_items(&dir, 256) {
-            if existing.contains(&item.path.to_ascii_lowercase()) {
+    for item in candidates {
+        let key = item.path.to_ascii_lowercase();
+        if !existing.insert(key) {
+            continue;
+        }
+
+        let target_idx = if cfg.behavior.route_new_to_inbox {
+            ensure_new_items_pane(cfg, work_area)
+        } else {
+            let matched_title = match_rule_target(&cfg.rules, &item);
+            matched_title
+                .and_then(|title| {
+                    cfg.panes.iter().position(|p| {
+                        p.kind == PaneKind::VirtualGroup && p.title.eq_ignore_ascii_case(title)
+                    })
+                })
+                .or_else(|| ensure_new_items_pane(cfg, work_area))
+        };
+
+        if let Some(idx) = target_idx {
+            let pane = &mut cfg.panes[idx];
+            if pane.items.len() >= MAX_ITEMS_PER_PANE {
                 continue;
             }
-            let target = match_rule_target(&cfg.rules, &item).unwrap_or("Apps");
-            if let Some(pane) = cfg
-                .panes
-                .iter_mut()
-                .find(|p| p.kind == PaneKind::VirtualGroup && p.title.eq_ignore_ascii_case(target))
-            {
-                if pane.items.len() >= MAX_ITEMS_PER_PANE {
-                    continue;
-                }
-                pane.items.push(item);
-                sort_items(&mut pane.items, pane.sort_order);
-                if !touched.contains(&pane.id) {
-                    touched.push(pane.id.clone());
-                }
+            pane.items.push(item);
+            sort_items(&mut pane.items, pane.sort_order);
+            if !touched.contains(&pane.id) {
+                touched.push(pane.id.clone());
             }
         }
     }
     touched
+}
+
+/// Routes any newly created Desktop items or newly installed app shortcuts into Panes.
+/// Returns the IDs of Panes that were created or modified.
+pub fn route_new_desktop_items(cfg: &mut AppConfig, work_area: (i32, i32, i32, i32)) -> Vec<String> {
+    if !cfg.behavior.auto_sort_new_desktop_files {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    for dir in desktop_directories() {
+        candidates.extend(scan_directory_items(&dir, 256));
+    }
+    route_candidate_items(cfg, candidates, work_area)
 }
 
 #[inline]
@@ -602,5 +665,50 @@ mod tests {
         assert!(exact > prefix);
         assert!(prefix > subseq);
         assert!(fuzzy_score("zzz", "Desktop").is_none());
+    }
+
+    #[test]
+    fn new_desktop_items_go_to_auto_created_new_items_pane_and_respect_desktop_pins() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.behavior.hide_native_desktop_icons);
+        assert!(cfg.behavior.route_new_to_inbox);
+
+        // One item already manually pinned on the desktop
+        let pinned_item = PaneItem {
+            display_name: "PinnedApp".into(),
+            path: r"C:\Users\Alice\Desktop\PinnedApp.lnk".into(),
+            is_dir: false,
+            pinned: false,
+        };
+        cfg.panes.push(PaneModel::new_desktop_pin(pinned_item.clone(), 100, 100));
+
+        // Incoming newly installed app + newly saved document + the already-pinned item
+        let incoming = vec![
+            pinned_item,
+            PaneItem {
+                display_name: "FreshApp".into(),
+                path: r"C:\Users\Public\Desktop\FreshApp.lnk".into(),
+                is_dir: false,
+                pinned: false,
+            },
+            PaneItem {
+                display_name: "Report.pdf".into(),
+                path: r"C:\Users\Alice\Desktop\Report.pdf".into(),
+                is_dir: false,
+                pinned: false,
+            },
+        ];
+
+        let touched = route_candidate_items(&mut cfg, incoming, (0, 0, 1920, 1040));
+        assert_eq!(touched.len(), 1);
+        let new_pane = cfg
+            .panes
+            .iter()
+            .find(|p| p.kind == PaneKind::VirtualGroup && p.title == NEW_ITEMS_PANE_TITLE)
+            .expect("New Items pane should be auto-created");
+        assert_eq!(new_pane.items.len(), 2);
+        assert!(new_pane.items.iter().any(|i| i.display_name == "FreshApp"));
+        assert!(new_pane.items.iter().any(|i| i.display_name == "Report.pdf"));
+        assert!(!new_pane.items.iter().any(|i| i.display_name == "PinnedApp"));
     }
 }
