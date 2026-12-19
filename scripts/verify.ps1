@@ -5,7 +5,13 @@ $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location -LiteralPath $root
+$prevRustFlags = $env:RUSTFLAGS
 try {
+    $remapFlags = "--remap-path-prefix=$env:USERPROFILE=/build --remap-path-prefix=$root=/src"
+    if ($env:CARGO_HOME) {
+        $remapFlags = "$remapFlags --remap-path-prefix=$env:CARGO_HOME=/cargo"
+    }
+
     Write-Host "[1/6] Running unit tests (--locked)..."
     cargo test --locked
     if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
@@ -17,7 +23,9 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "cargo clippy (store no-default-features) failed" }
 
     Write-Host "[3/6] Building optimized standalone release binary..."
+    $env:RUSTFLAGS = if ($prevRustFlags) { "$prevRustFlags $remapFlags" } else { $remapFlags }
     cargo build --release --locked
+    $env:RUSTFLAGS = $prevRustFlags
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
 
     $exe = Join-Path $root "target\release\muntin.exe"
@@ -51,10 +59,13 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "MSIX packaging failed" }
 
     Write-Host "[6/6] Re-building standalone release binary for final dist check..."
+    $env:RUSTFLAGS = if ($prevRustFlags) { "$prevRustFlags $remapFlags" } else { $remapFlags }
     cargo build --release --locked
+    $env:RUSTFLAGS = $prevRustFlags
     if ($LASTEXITCODE -ne 0) { throw "final standalone release build failed" }
 
     Write-Host "ALL 6 VERIFICATION CHECKS PASSED."
 } finally {
+    $env:RUSTFLAGS = $prevRustFlags
     Pop-Location
 }

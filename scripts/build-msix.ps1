@@ -1,8 +1,8 @@
 # Builds a Microsoft Store-ready MSIX package using the installed Windows 10/11 SDK makeappx.exe.
 # Compiles Muntin with `--no-default-features` so standalone self-update code is stripped at compile time.
 param(
-    [ValidatePattern('^\d+\.\d+\.\d+\.\d+$')]
-    [string]$Version = "1.0.0.0",
+    [ValidatePattern('^$|^\d+\.\d+\.\d+\.\d+$')]
+    [string]$Version = "",
 
     [ValidatePattern('^CN=[A-Za-z0-9._\- ]{1,128}$')]
     [string]$Publisher = "CN=MuntinPublisher",
@@ -21,10 +21,26 @@ if ($Publisher -eq "CN=MuntinPublisher" -and -not $AllowUnsignedDev) {
 }
 
 $root = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $cargoToml = Get-Content -LiteralPath (Join-Path $root "Cargo.toml") -Raw
+    if ($cargoToml -match '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') {
+        $Version = "$($Matches[1]).0"
+    } else {
+        throw "Failed to parse version from Cargo.toml"
+    }
+}
 Push-Location -LiteralPath $root
+$prevRustFlags = $env:RUSTFLAGS
 try {
+    # Remap local developer paths out of panic/debug strings in release binaries
+    $remapFlags = "--remap-path-prefix=$env:USERPROFILE=/build --remap-path-prefix=$root=/src"
+    if ($env:CARGO_HOME) {
+        $remapFlags = "$remapFlags --remap-path-prefix=$env:CARGO_HOME=/cargo"
+    }
+    $env:RUSTFLAGS = if ($prevRustFlags) { "$prevRustFlags $remapFlags" } else { $remapFlags }
+
     # Always build a fresh Store MSIX binary with locked deps and standalone updater stripped at compile time
-    Write-Host "Building Store-compliant release binary (--locked --no-default-features)..."
+    Write-Host "Building Store-compliant release binary v$Version (--locked --no-default-features)..."
     cargo build --release --locked --no-default-features
     if ($LASTEXITCODE -ne 0) { throw "cargo build --release --locked --no-default-features failed" }
 
@@ -82,5 +98,6 @@ try {
     Write-Host "Built Store MSIX: $msixOut"
     Write-Host "Generated checksums: $sumsPath"
 } finally {
+    $env:RUSTFLAGS = $prevRustFlags
     Pop-Location
 }
