@@ -6,16 +6,16 @@
   xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
   IgnorableNamespaces="uap rescap desktop">
 
-  <!-- Replace Publisher with your Microsoft Partner Center Publisher CN before Store submission -->
+  <!-- Assigned Microsoft Partner Center Store Identity (Store ID: 9NN0T7R1SL83) -->
   <Identity
-    Name="Muntin.DesktopOrganizer"
-    Publisher="CN=MuntinPublisher"
-    Version="1.0.1.0"
+    Name="Disame.Muntin"
+    Publisher="CN=CC350014-1964-4C3C-BCF7-6D4262F0EC93"
+    Version="1.0.2.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
     <DisplayName>Muntin</DisplayName>
-    <PublisherDisplayName>Muntin</PublisherDisplayName>
+    <PublisherDisplayName>Disame</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
 

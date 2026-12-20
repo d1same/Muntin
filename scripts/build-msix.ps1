@@ -4,8 +4,14 @@ param(
     [ValidatePattern('^$|^\d+\.\d+\.\d+\.\d+$')]
     [string]$Version = "",
 
+    [ValidatePattern('^[A-Za-z0-9._\-]{3,50}$')]
+    [string]$IdentityName = "Disame.Muntin",
+
     [ValidatePattern('^CN=[A-Za-z0-9._\- ]{1,128}$')]
-    [string]$Publisher = "CN=MuntinPublisher",
+    [string]$Publisher = "CN=CC350014-1964-4C3C-BCF7-6D4262F0EC93",
+
+    [ValidatePattern('^[A-Za-z0-9._\- ]{1,128}$')]
+    [string]$PublisherDisplayName = "Disame",
 
     [ValidatePattern('^[A-Za-z0-9_\-]{1,64}$')]
     [string]$OutDir = "dist",
@@ -50,16 +56,18 @@ try {
     }
 
     $sdkRoot = "C:\Program Files (x86)\Windows Kits\10\bin"
-    $makeappx = Get-ChildItem -LiteralPath $sdkRoot -Directory -ErrorAction SilentlyContinue |
+    $sdkBinDir = Get-ChildItem -LiteralPath $sdkRoot -Directory -ErrorAction SilentlyContinue |
         Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
         Sort-Object { [version]$_.Name } -Descending |
-        ForEach-Object { Join-Path $_.FullName "x64\makeappx.exe" } |
-        Where-Object { Test-Path -LiteralPath $_ } |
+        ForEach-Object { Join-Path $_.FullName "x64" } |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_ "makeappx.exe") } |
         Select-Object -First 1
 
-    if (-not $makeappx) {
+    if (-not $sdkBinDir) {
         throw "Windows SDK makeappx.exe (x64) not found under $sdkRoot"
     }
+    $makeappx = Join-Path $sdkBinDir "makeappx.exe"
+    $makepri = Join-Path $sdkBinDir "makepri.exe"
 
     $outRoot = [System.IO.Path]::GetFullPath((Join-Path $root $OutDir))
     if (-not $outRoot.StartsWith($root + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -78,10 +86,30 @@ try {
     }
 
     # Mutate AppxManifest.xml via XML DOM (prevents XML attribute injection)
+    $manifestPath = Join-Path $staging "AppxManifest.xml"
     [xml]$doc = Get-Content -LiteralPath (Join-Path $root "packaging\msix\AppxManifest.xml") -Raw
+    $doc.Package.Identity.SetAttribute("Name", $IdentityName)
     $doc.Package.Identity.SetAttribute("Version", $Version)
     $doc.Package.Identity.SetAttribute("Publisher", $Publisher)
-    $doc.Save((Join-Path $staging "AppxManifest.xml"))
+    $doc.Package.Properties.PublisherDisplayName = $PublisherDisplayName
+    $doc.Save($manifestPath)
+
+    # Generate a single unified MRT resources.pri (remove <packaging> split config so scale-200/400 stay in one .msix)
+    if (Test-Path -LiteralPath $makepri) {
+        $priConfig = Join-Path $outRoot "priconfig.xml"
+        $priOut = Join-Path $staging "resources.pri"
+        & $makepri createconfig /cf $priConfig /dq en-US /o | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "makepri createconfig failed with exit code $LASTEXITCODE" }
+        [xml]$priXml = Get-Content -LiteralPath $priConfig -Raw
+        $pkgNode = $priXml.SelectSingleNode("//packaging")
+        if ($pkgNode) {
+            [void]$pkgNode.ParentNode.RemoveChild($pkgNode)
+            $priXml.Save($priConfig)
+        }
+        & $makepri new /pr $staging /cf $priConfig /mn $manifestPath /of $priOut /o | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "makepri new failed with exit code $LASTEXITCODE" }
+        Remove-Item -LiteralPath $priConfig -Force -ErrorAction SilentlyContinue
+    }
 
     $msixOut = Join-Path $outRoot "Muntin-$Version-x64.msix"
     if (Test-Path -LiteralPath $msixOut) {
