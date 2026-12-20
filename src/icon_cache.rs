@@ -6,6 +6,7 @@
 //!   so Windows Shell never resolves remote UNC `IconLocation` paths or runs untrusted icon handlers.
 //! - Actual `HBITMAP` dimensions are queried via `GetObjectW` with overflow-checked bounds before `GetDIBits`.
 
+use crate::model::RECYCLE_BIN_VIRTUAL_PATH;
 use crate::rules::{has_reparse_ancestor, is_safe_user_path};
 use crate::win_raii::{BorrowedWindowDc, OwnedHbitmap, OwnedHicon, OwnedMemDc};
 use lru::LruCache;
@@ -23,12 +24,12 @@ use windows::Win32::Storage::FileSystem::{
     FILE_FLAGS_AND_ATTRIBUTES,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
+    CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
 };
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName, SHGetFileInfoW, ShellLink,
-    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES, SIIGBF_ICONONLY,
-    SIIGBF_RESIZETOFIT, SLGP_RAWPATH,
+    FOLDERID_RecycleBinFolder, IShellItemImageFactory, IShellLinkW, SHCreateItemFromParsingName,
+    SHGetFileInfoW, SHGetKnownFolderIDList, ShellLink, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    SHGFI_PIDL, SHGFI_USEFILEATTRIBUTES, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT, SLGP_RAWPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DrawIconEx, DI_NORMAL};
 
@@ -187,6 +188,10 @@ pub fn extract_shell_icon_bgra(path: &str, size: u32) -> Option<IconBitmapData> 
         return None;
     }
 
+    if path == RECYCLE_BIN_VIRTUAL_PATH {
+        return try_recycle_bin_icon(size);
+    }
+
     // Safe attribute-only extraction for shortcut/network-capable/downloaded files
     if should_use_extension_only_icon(path) {
         return try_shgetfileinfo_icon(path, size, true);
@@ -202,6 +207,27 @@ pub fn extract_shell_icon_bgra(path: &str, size: u32) -> Option<IconBitmapData> 
 
     // Fallback: SHGetFileInfoW -> DrawIconEx into 32-bit DIB section
     try_shgetfileinfo_icon(path, size, false)
+}
+
+fn try_recycle_bin_icon(size: u32) -> Option<IconBitmapData> {
+    let total_bytes = checked_bgra_len(size, size)?;
+    unsafe {
+        let pidl = SHGetKnownFolderIDList(&FOLDERID_RecycleBinFolder, 0, None).ok()?;
+        let mut sfi = SHFILEINFOW::default();
+        let res = SHGetFileInfoW(
+            PCWSTR(pidl as *const u16),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut sfi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        CoTaskMemFree(Some(pidl as *const _));
+        if res == 0 || sfi.hIcon.is_invalid() {
+            return None;
+        }
+        let icon = OwnedHicon(sfi.hIcon);
+        render_hicon_to_bgra(icon.0, size, total_bytes)
+    }
 }
 
 fn try_shell_item_image(wide_path: &[u16], size: u32) -> Option<IconBitmapData> {
@@ -277,7 +303,16 @@ fn try_shgetfileinfo_icon(
             return None;
         }
         let icon = OwnedHicon(sfi.hIcon);
+        render_hicon_to_bgra(icon.0, size, total_bytes)
+    }
+}
 
+fn render_hicon_to_bgra(
+    hicon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    size: u32,
+    total_bytes: usize,
+) -> Option<IconBitmapData> {
+    unsafe {
         let screen_dc = BorrowedWindowDc {
             hwnd: HWND::default(),
             hdc: GetDC(HWND::default()),
@@ -321,7 +356,7 @@ fn try_shgetfileinfo_icon(
             mem_dc.0,
             0,
             0,
-            icon.0,
+            hicon,
             size as i32,
             size as i32,
             0,

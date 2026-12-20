@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-pub const CONFIG_SCHEMA_VERSION: u32 = 2;
+pub const CONFIG_SCHEMA_VERSION: u32 = 3;
 pub const MIN_PANE_WIDTH: i32 = 172;
 pub const MIN_PANE_HEIGHT: i32 = 112;
 pub const DESKTOP_PIN_WIDTH: i32 = 96;
@@ -12,6 +12,7 @@ pub const MAX_PANE_HEIGHT: i32 = 1600;
 pub const HEADER_HEIGHT_DIP: f32 = 38.0;
 pub const SNAP_GRID_PX: i32 = 12;
 pub const NEW_ITEMS_PANE_TITLE: &str = "New Items";
+pub const RECYCLE_BIN_VIRTUAL_PATH: &str = "shell:RecycleBinFolder";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -156,6 +157,21 @@ pub struct PaneItem {
     pub is_dir: bool,
     #[serde(default)]
     pub pinned: bool,
+}
+
+impl PaneItem {
+    pub fn recycle_bin() -> Self {
+        Self {
+            display_name: "Recycle Bin".to_string(),
+            path: RECYCLE_BIN_VIRTUAL_PATH.to_string(),
+            is_dir: true,
+            pinned: true,
+        }
+    }
+
+    pub fn is_recycle_bin(&self) -> bool {
+        self.path == RECYCLE_BIN_VIRTUAL_PATH
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

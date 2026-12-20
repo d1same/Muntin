@@ -30,6 +30,7 @@ pub const TRAY_CMD_REIMPORT_DESKTOP: u32 = 3009;
 pub const TRAY_CMD_SETTINGS: u32 = 3010;
 pub const TRAY_CMD_CHECK_UPDATES: u32 = 3011;
 pub const TRAY_CMD_QUIT: u32 = 3012;
+pub const TRAY_CMD_OPEN_RECYCLE_BIN: u32 = 3013;
 pub const TRAY_CMD_PAGE_BASE: u32 = 3100;
 
 pub struct TrayIcon {
@@ -69,6 +70,7 @@ impl TrayIcon {
 
             append(menu.0, TRAY_CMD_NEW_PANE, "New Glass Pane");
             append(menu.0, TRAY_CMD_NEW_PORTAL, "Add Folder Portal...");
+            append(menu.0, TRAY_CMD_OPEN_RECYCLE_BIN, "Open Recycle Bin");
             let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
 
             append(menu.0, TRAY_CMD_SEARCH, "Quick Search  (Ctrl+Alt+F)");

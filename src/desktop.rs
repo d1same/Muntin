@@ -5,6 +5,7 @@
 //! - Process RAM & GDI/USER handle diagnostics
 
 use crate::error::{MuntinError, Result};
+use crate::model::RECYCLE_BIN_VIRTUAL_PATH;
 use crate::rules::{has_reparse_ancestor, is_safe_user_path};
 use std::path::Path;
 use windows::core::{PCWSTR, PWSTR};
@@ -23,10 +24,10 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS, GR_USEROBJECTS,
 };
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems,
-    ShellExecuteExW, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
-    SIGDN_FILESYSPATH,
+    FileOpenDialog, IFileOpenDialog, ILCreateFromPathW, ILFree, SHEmptyRecycleBinW,
+    SHFileOperationW, SHOpenFolderAndSelectItems, ShellExecuteExW, FOF_ALLOWUNDO, FOS_FILEMUSTEXIST,
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FO_DELETE, SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST,
+    SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW, SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GetParent, GetShellWindow, GetWindowThreadProcessId,
@@ -278,6 +279,22 @@ pub fn safe_open_item(path: &str) -> Result<()> {
             "Blocked opening unsafe path: {path}"
         )));
     }
+    if path == RECYCLE_BIN_VIRTUAL_PATH {
+        let verb = to_wide("open");
+        let target = to_wide(RECYCLE_BIN_VIRTUAL_PATH);
+        let mut sei = SHELLEXECUTEINFOW {
+            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+            lpVerb: PCWSTR(verb.as_ptr()),
+            lpFile: PCWSTR(target.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        unsafe {
+            ShellExecuteExW(&mut sei)?;
+        }
+        return Ok(());
+    }
     let p = Path::new(path);
     if has_reparse_ancestor(p) {
         return Err(MuntinError::Security(
@@ -337,6 +354,51 @@ pub fn safe_show_properties(path: &str) -> Result<()> {
         ShellExecuteExW(&mut sei)?;
     }
     Ok(())
+}
+
+/// Opens the native Windows Empty Recycle Bin confirmation dialog.
+pub fn empty_recycle_bin(hwnd: HWND) -> Result<()> {
+    unsafe {
+        let _ = SHEmptyRecycleBinW(hwnd, PCWSTR::null(), 0);
+    }
+    Ok(())
+}
+
+/// Safely moves one or more validated local non-reparse files/folders to the Windows Recycle Bin
+/// via native `SHFileOperationW` (`FO_DELETE | FOF_ALLOWUNDO`) with Windows' standard confirmation.
+/// Returns `Ok(true)` if the operation succeeded and was not aborted by the user.
+pub fn safe_recycle_items(hwnd: HWND, paths: &[String]) -> Result<bool> {
+    let mut wide_list: Vec<u16> = Vec::new();
+    let mut valid_count = 0usize;
+
+    for raw in paths {
+        if raw == RECYCLE_BIN_VIRTUAL_PATH || !is_safe_user_path(raw) {
+            continue;
+        }
+        let p = Path::new(raw);
+        if has_reparse_ancestor(p) || !p.exists() {
+            continue;
+        }
+        wide_list.extend(raw.encode_utf16());
+        wide_list.push(0);
+        valid_count += 1;
+    }
+
+    if valid_count == 0 {
+        return Ok(false);
+    }
+    // SHFileOperationW requires a double-NUL-terminated list of paths
+    wide_list.push(0);
+
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd,
+        wFunc: FO_DELETE,
+        pFrom: PCWSTR(wide_list.as_ptr()),
+        fFlags: FOF_ALLOWUNDO.0 as u16,
+        ..Default::default()
+    };
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    Ok(rc == 0 && !op.fAnyOperationsAborted.as_bool())
 }
 
 /// Safely reveals an item in Windows Explorer using `SHOpenFolderAndSelectItems` (PIDL API,

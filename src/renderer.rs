@@ -364,6 +364,7 @@ pub struct PaneRenderState<'a> {
     pub pane: &'a PaneModel,
     pub appearance: &'a AppearanceSettings,
     pub hovered_item: Option<usize>,
+    pub selected_paths: &'a HashSet<String>,
     pub hovered_header_btn: HeaderButton,
     pub header_hovered: bool,
     pub drag_over: bool,
@@ -767,11 +768,21 @@ impl PaneRenderer {
                 palette.text_primary,
             );
 
-            // Item count pill
+            // Item count (or active multi-selection count) pill
             if state.appearance.show_item_counts && w > 190.0 {
-                let count_text = format!("{}", filtered.len());
-                let pill_rect = rect_f(w - 116.0, 9.0, w - 88.0, HEADER_HEIGHT_DIP - 9.0);
-                brush.SetColor(&palette.pill_bg);
+                let sel_count = state.selected_paths.len();
+                let count_text = if sel_count > 1 {
+                    format!("{sel_count} sel")
+                } else {
+                    format!("{}", filtered.len())
+                };
+                let pill_w = if sel_count > 1 { 46.0 } else { 28.0 };
+                let pill_rect = rect_f(w - 88.0 - pill_w, 9.0, w - 88.0, HEADER_HEIGHT_DIP - 9.0);
+                brush.SetColor(if sel_count > 1 {
+                    &rgba(ar, ag, ab, 0.28)
+                } else {
+                    &palette.pill_bg
+                });
                 rt.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
                         rect: pill_rect,
@@ -786,7 +797,11 @@ impl PaneRenderer {
                     &gfx.fmt_badge,
                     &pill_rect,
                     brush,
-                    palette.text_secondary,
+                    if sel_count > 1 {
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary
+                    },
                 );
             }
 
@@ -892,7 +907,19 @@ impl PaneRenderer {
                             continue;
                         }
 
-                        if state.hovered_item == Some(vis_idx) {
+                        let key_lower = item.path.to_ascii_lowercase();
+                        let is_selected = state.selected_paths.contains(&key_lower);
+                        if is_selected {
+                            let rr = D2D1_ROUNDED_RECT {
+                                rect: cell,
+                                radiusX: 8.0,
+                                radiusY: 8.0,
+                            };
+                            brush.SetColor(&rgba(ar, ag, ab, 0.25));
+                            rt.FillRoundedRectangle(&rr, brush);
+                            brush.SetColor(&rgba(ar, ag, ab, 0.85));
+                            rt.DrawRoundedRectangle(&rr, brush, 1.35, None);
+                        } else if state.hovered_item == Some(vis_idx) {
                             let rr = D2D1_ROUNDED_RECT {
                                 rect: cell,
                                 radiusX: 8.0,

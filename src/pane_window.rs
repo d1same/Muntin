@@ -11,7 +11,7 @@ use crate::icon_cache::IconCache;
 use crate::model::{
     AccentTint, AppearanceSettings, PaneKind, PaneModel, SortOrder, DESKTOP_PIN_HEIGHT,
     DESKTOP_PIN_WIDTH, HEADER_HEIGHT_DIP, MAX_PANE_HEIGHT, MAX_PANE_WIDTH, MIN_PANE_HEIGHT,
-    MIN_PANE_WIDTH, NEW_ITEMS_PANE_TITLE,
+    MIN_PANE_WIDTH, NEW_ITEMS_PANE_TITLE, RECYCLE_BIN_VIRTUAL_PATH,
 };
 use crate::renderer::{
     GraphicsContext, HeaderButton, PaneLayoutMetrics, PaneRenderState, PaneRenderer,
@@ -20,6 +20,7 @@ use crate::rules::is_safe_user_path;
 use crate::theme::{apply_desktop_pin_dwm_chrome, apply_pane_dwm_chrome, resolve_palette};
 use crate::win_raii::OwnedHmenu;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Once;
 use std::time::Instant;
@@ -29,7 +30,8 @@ use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTS
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetKeyState, ReleaseCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
+    VK_DELETE, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -59,6 +61,9 @@ const CMD_REMOVE_ITEM: u32 = 1004;
 const CMD_PROPS_ITEM: u32 = 1005;
 const CMD_PLACE_ON_DESKTOP: u32 = 1006;
 const CMD_RETURN_TO_PANE: u32 = 1007;
+const CMD_RECYCLE_ITEM: u32 = 1008;
+const CMD_EMPTY_RECYCLE_BIN: u32 = 1009;
+const CMD_CLEAR_SELECTION: u32 = 1010;
 
 const CMD_TOGGLE_ROLLUP: u32 = 2001;
 const CMD_TOGGLE_LOCK: u32 = 2002;
@@ -79,7 +84,10 @@ pub enum PaneAction {
     TogglePinItem { pane_id: String, path: String },
     PlaceOnDesktop { pane_id: String, path: String },
     ReturnPinToPane { pane_id: String },
+    RecycleItems { pane_id: String, paths: Vec<String> },
+    EmptyRecycleBin,
     RemoveItem { pane_id: String, path: String },
+    RemoveItems { pane_id: String, paths: Vec<String> },
     FilesDropped { pane_id: String, paths: Vec<String> },
     MovedOrResized {
         pane_id: String,
@@ -117,6 +125,8 @@ struct PaneWindowInner {
     on_action: Rc<RefCell<Vec<PaneAction>>>,
     snap_fn: SnapBoundsFn,
     hovered_item: Option<usize>,
+    selected_paths: HashSet<String>,
+    selection_anchor: Option<usize>,
     hovered_header_btn: HeaderButton,
     header_hovered: bool,
     mouse_tracking: bool,
@@ -191,6 +201,8 @@ impl PaneWindow {
             on_action: action_queue,
             snap_fn,
             hovered_item: None,
+            selected_paths: HashSet::new(),
+            selection_anchor: None,
             hovered_header_btn: HeaderButton::None,
             header_hovered: false,
             mouse_tracking: false,
@@ -292,6 +304,12 @@ impl PaneWindow {
 
             inner.model = model.clone();
             inner.appearance = appearance.clone();
+            let valid_keys: HashSet<String> = model
+                .items
+                .iter()
+                .map(|i| i.path.to_ascii_lowercase())
+                .collect();
+            inner.selected_paths.retain(|k| valid_keys.contains(k));
 
             if theme_changed && model.kind != PaneKind::DesktopPin {
                 let palette = resolve_palette(appearance.theme, appearance.opacity, model.accent);
@@ -716,12 +734,14 @@ unsafe extern "system" fn pane_wnd_proc(
                 inner.pin_drag_origin = Some((x as i32, y as i32));
                 return LRESULT(0);
             }
+            let _ = SetFocus(hwnd);
             let mut cr = RECT::default();
             let _ = GetClientRect(hwnd, &mut cr);
+            let indices = filtered_indices(inner);
             let metrics = PaneLayoutMetrics::compute(
                 cr.right as f32,
                 cr.bottom as f32,
-                inner.model.items.len(),
+                indices.len(),
                 &inner.appearance,
             );
             match metrics.hit_test_header_button(x, y) {
@@ -741,7 +761,53 @@ unsafe extern "system" fn pane_wnd_proc(
                 HeaderButton::Menu => {
                     show_header_context_menu(hwnd, inner);
                 }
-                HeaderButton::None => {}
+                HeaderButton::None => {
+                    if y >= HEADER_HEIGHT_DIP {
+                        let ctrl_down = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                        let shift_down = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                        if let Some(vis_idx) =
+                            metrics.hit_test_item(x, y, indices.len(), inner.scroll_y)
+                        {
+                            if let Some(&real_idx) = indices.get(vis_idx) {
+                                if let Some(item) = inner.model.items.get(real_idx) {
+                                    let key = item.path.to_ascii_lowercase();
+                                    if shift_down {
+                                        let anchor = inner.selection_anchor.unwrap_or(vis_idx);
+                                        if !ctrl_down {
+                                            inner.selected_paths.clear();
+                                        }
+                                        let (lo, hi) = if anchor <= vis_idx {
+                                            (anchor, vis_idx)
+                                        } else {
+                                            (vis_idx, anchor)
+                                        };
+                                        for &r_idx in &indices[lo..=hi] {
+                                            if let Some(it) = inner.model.items.get(r_idx) {
+                                                inner
+                                                    .selected_paths
+                                                    .insert(it.path.to_ascii_lowercase());
+                                            }
+                                        }
+                                    } else if ctrl_down {
+                                        if !inner.selected_paths.remove(&key) {
+                                            inner.selected_paths.insert(key);
+                                        }
+                                        inner.selection_anchor = Some(vis_idx);
+                                    } else {
+                                        inner.selected_paths.clear();
+                                        inner.selected_paths.insert(key);
+                                        inner.selection_anchor = Some(vis_idx);
+                                    }
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
+                            }
+                        } else if !ctrl_down && !shift_down && !inner.selected_paths.is_empty() {
+                            inner.selected_paths.clear();
+                            inner.selection_anchor = None;
+                            let _ = InvalidateRect(hwnd, None, false);
+                        }
+                    }
+                }
             }
             LRESULT(0)
         }
@@ -809,7 +875,17 @@ unsafe extern "system" fn pane_wnd_proc(
 
             if ly >= HEADER_HEIGHT_DIP {
                 if let Some(path) = hit_test_filtered_path(hwnd, inner, lx, ly) {
-                    show_item_context_menu(hwnd, inner, &path);
+                    let key = path.to_ascii_lowercase();
+                    if !inner.selected_paths.contains(&key) {
+                        inner.selected_paths.clear();
+                        inner.selected_paths.insert(key);
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    if inner.selected_paths.len() > 1 {
+                        show_multi_item_context_menu(hwnd, inner);
+                    } else {
+                        show_item_context_menu(hwnd, inner, &path);
+                    }
                     return LRESULT(0);
                 }
             }
@@ -851,9 +927,30 @@ unsafe extern "system" fn pane_wnd_proc(
         }
 
         WM_KEYDOWN => {
-            if wparam.0 == 0x1B && !inner.filter_text.is_empty() {
-                inner.filter_text.clear();
+            let ctrl_down = GetKeyState(VK_CONTROL.0 as i32) < 0;
+            if wparam.0 == 0x1B {
+                if !inner.selected_paths.is_empty() || !inner.filter_text.is_empty() {
+                    inner.selected_paths.clear();
+                    inner.selection_anchor = None;
+                    inner.filter_text.clear();
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+            } else if ctrl_down && wparam.0 == b'A' as usize {
+                inner.selected_paths.clear();
+                for real_idx in filtered_indices(inner) {
+                    if let Some(it) = inner.model.items.get(real_idx) {
+                        inner.selected_paths.insert(it.path.to_ascii_lowercase());
+                    }
+                }
                 let _ = InvalidateRect(hwnd, None, false);
+            } else if wparam.0 == VK_DELETE.0 as usize && !inner.selected_paths.is_empty() {
+                let paths = collect_selected_paths(inner);
+                if !paths.is_empty() {
+                    inner.on_action.borrow_mut().push(PaneAction::RecycleItems {
+                        pane_id: inner.model.id.clone(),
+                        paths,
+                    });
+                }
             }
             LRESULT(0)
         }
@@ -925,6 +1022,7 @@ unsafe extern "system" fn pane_wnd_proc(
                     pane: &inner.model,
                     appearance: &inner.appearance,
                     hovered_item: inner.hovered_item,
+                    selected_paths: &inner.selected_paths,
                     hovered_header_btn: inner.hovered_header_btn,
                     header_hovered: inner.header_hovered,
                     drag_over: inner.drag_over,
@@ -997,11 +1095,103 @@ unsafe fn hit_test_filtered_path(
     inner.model.items.get(real_idx).map(|i| i.path.clone())
 }
 
+fn collect_selected_paths(inner: &PaneWindowInner) -> Vec<String> {
+    inner
+        .model
+        .items
+        .iter()
+        .filter(|i| inner.selected_paths.contains(&i.path.to_ascii_lowercase()))
+        .map(|i| i.path.clone())
+        .collect()
+}
+
+unsafe fn show_multi_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) {
+    let paths = collect_selected_paths(inner);
+    if paths.is_empty() {
+        return;
+    }
+    let real_paths: Vec<String> = paths
+        .iter()
+        .filter(|p| p.as_str() != RECYCLE_BIN_VIRTUAL_PATH)
+        .cloned()
+        .collect();
+    let count = paths.len();
+
+    let Ok(hmenu) = CreatePopupMenu() else {
+        return;
+    };
+    let menu = OwnedHmenu(hmenu);
+
+    append_item(menu.0, CMD_OPEN_ITEM, &format!("Open {count} Selected Items"));
+    if !real_paths.is_empty() {
+        append_item(
+            menu.0,
+            CMD_RECYCLE_ITEM,
+            &format!("Move {} Item(s) to Recycle Bin", real_paths.len()),
+        );
+    }
+    if inner.model.kind == PaneKind::VirtualGroup {
+        let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
+        append_item(
+            menu.0,
+            CMD_REMOVE_ITEM,
+            &format!("Remove {count} Items from Pane (Keeps Files)"),
+        );
+    }
+    let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
+    append_item(menu.0, CMD_CLEAR_SELECTION, "Clear Selection");
+
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let cmd = TrackPopupMenu(
+        menu.0,
+        TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        0,
+        hwnd,
+        None,
+    )
+    .0 as u32;
+
+    match cmd {
+        CMD_OPEN_ITEM => {
+            let mut q = inner.on_action.borrow_mut();
+            for p in paths.into_iter().take(16) {
+                q.push(PaneAction::OpenItem { path: p });
+            }
+        }
+        CMD_RECYCLE_ITEM => {
+            if !real_paths.is_empty() {
+                inner.on_action.borrow_mut().push(PaneAction::RecycleItems {
+                    pane_id: inner.model.id.clone(),
+                    paths: real_paths,
+                });
+            }
+        }
+        CMD_REMOVE_ITEM => {
+            inner.on_action.borrow_mut().push(PaneAction::RemoveItems {
+                pane_id: inner.model.id.clone(),
+                paths,
+            });
+            inner.selected_paths.clear();
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        CMD_CLEAR_SELECTION => {
+            inner.selected_paths.clear();
+            inner.selection_anchor = None;
+            let _ = InvalidateRect(hwnd, None, false);
+        }
+        _ => {}
+    }
+}
+
 unsafe fn show_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner, path: &str) {
     let Ok(hmenu) = CreatePopupMenu() else {
         return;
     };
     let menu = OwnedHmenu(hmenu);
+    let is_recycle_bin = path == RECYCLE_BIN_VIRTUAL_PATH;
     let is_pinned = inner
         .model
         .items
@@ -1010,8 +1200,20 @@ unsafe fn show_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner, path: 
         .map(|i| i.pinned)
         .unwrap_or(false);
 
-    append_item(menu.0, CMD_OPEN_ITEM, "Open");
-    append_item(menu.0, CMD_REVEAL_ITEM, "Open File Location");
+    append_item(
+        menu.0,
+        CMD_OPEN_ITEM,
+        if is_recycle_bin {
+            "Open Recycle Bin"
+        } else {
+            "Open"
+        },
+    );
+    if is_recycle_bin {
+        append_item(menu.0, CMD_EMPTY_RECYCLE_BIN, "Empty Recycle Bin...");
+    } else {
+        append_item(menu.0, CMD_REVEAL_ITEM, "Open File Location");
+    }
     append_item(
         menu.0,
         CMD_PIN_ITEM,
@@ -1022,8 +1224,11 @@ unsafe fn show_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner, path: 
         CMD_PLACE_ON_DESKTOP,
         "Place on Desktop (Outside Panes)",
     );
-    let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
-    append_item(menu.0, CMD_PROPS_ITEM, "Properties");
+    if !is_recycle_bin {
+        let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
+        append_item(menu.0, CMD_RECYCLE_ITEM, "Move to Recycle Bin");
+        append_item(menu.0, CMD_PROPS_ITEM, "Properties");
+    }
     if inner.model.kind == PaneKind::VirtualGroup {
         let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
         append_item(menu.0, CMD_REMOVE_ITEM, "Remove from Pane (Keeps File)");
@@ -1046,6 +1251,10 @@ unsafe fn show_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner, path: 
         CMD_OPEN_ITEM => inner.on_action.borrow_mut().push(PaneAction::OpenItem {
             path: path.to_string(),
         }),
+        CMD_EMPTY_RECYCLE_BIN => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::EmptyRecycleBin),
         CMD_REVEAL_ITEM => inner.on_action.borrow_mut().push(PaneAction::RevealItem {
             path: path.to_string(),
         }),
@@ -1063,6 +1272,10 @@ unsafe fn show_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner, path: 
                 pane_id: inner.model.id.clone(),
                 path: path.to_string(),
             }),
+        CMD_RECYCLE_ITEM => inner.on_action.borrow_mut().push(PaneAction::RecycleItems {
+            pane_id: inner.model.id.clone(),
+            paths: vec![path.to_string()],
+        }),
         CMD_PROPS_ITEM => inner
             .on_action
             .borrow_mut()
@@ -1085,16 +1298,31 @@ unsafe fn show_desktop_pin_context_menu(hwnd: HWND, inner: &mut PaneWindowInner)
         return;
     };
     let menu = OwnedHmenu(hmenu);
+    let is_recycle_bin = item.is_recycle_bin();
 
-    append_item(menu.0, CMD_OPEN_ITEM, "Open");
+    append_item(
+        menu.0,
+        CMD_OPEN_ITEM,
+        if is_recycle_bin {
+            "Open Recycle Bin"
+        } else {
+            "Open"
+        },
+    );
+    if is_recycle_bin {
+        append_item(menu.0, CMD_EMPTY_RECYCLE_BIN, "Empty Recycle Bin...");
+    }
     append_item(
         menu.0,
         CMD_RETURN_TO_PANE,
         &format!("Move Back to \"{NEW_ITEMS_PANE_TITLE}\" Pane"),
     );
-    append_item(menu.0, CMD_REVEAL_ITEM, "Open File Location");
-    let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
-    append_item(menu.0, CMD_PROPS_ITEM, "Properties");
+    if !is_recycle_bin {
+        append_item(menu.0, CMD_REVEAL_ITEM, "Open File Location");
+        let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
+        append_item(menu.0, CMD_RECYCLE_ITEM, "Move to Recycle Bin");
+        append_item(menu.0, CMD_PROPS_ITEM, "Properties");
+    }
     let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
     append_item(menu.0, CMD_DELETE_PANE, "Remove from Desktop (Keeps File)");
 
@@ -1116,6 +1344,10 @@ unsafe fn show_desktop_pin_context_menu(hwnd: HWND, inner: &mut PaneWindowInner)
             .on_action
             .borrow_mut()
             .push(PaneAction::OpenItem { path: item.path }),
+        CMD_EMPTY_RECYCLE_BIN => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::EmptyRecycleBin),
         CMD_RETURN_TO_PANE => inner
             .on_action
             .borrow_mut()
@@ -1126,6 +1358,10 @@ unsafe fn show_desktop_pin_context_menu(hwnd: HWND, inner: &mut PaneWindowInner)
             .on_action
             .borrow_mut()
             .push(PaneAction::RevealItem { path: item.path }),
+        CMD_RECYCLE_ITEM => inner.on_action.borrow_mut().push(PaneAction::RecycleItems {
+            pane_id: inner.model.id.clone(),
+            paths: vec![item.path],
+        }),
         CMD_PROPS_ITEM => inner
             .on_action
             .borrow_mut()

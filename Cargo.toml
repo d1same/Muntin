@@ -1,6 +1,6 @@
 [package]
 name = "muntin"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 authors = ["Muntin Contributors"]
 description = "Muntin — Lightweight, hardware-accelerated Windows 11 desktop organizer with glass Panes, Folder Portals, and Microsoft Store-ready architecture."

@@ -1,7 +1,7 @@
 use crate::error::{MuntinError, Result};
 use crate::model::{
-    AppConfig, PaneKind, PaneModel, CONFIG_SCHEMA_VERSION, DESKTOP_PIN_HEIGHT, DESKTOP_PIN_WIDTH,
-    MAX_PANE_HEIGHT, MAX_PANE_WIDTH, MIN_PANE_HEIGHT, MIN_PANE_WIDTH,
+    AppConfig, PaneItem, PaneKind, PaneModel, CONFIG_SCHEMA_VERSION, DESKTOP_PIN_HEIGHT,
+    DESKTOP_PIN_WIDTH, MAX_PANE_HEIGHT, MAX_PANE_WIDTH, MIN_PANE_HEIGHT, MIN_PANE_WIDTH,
 };
 use crate::rules::{has_reparse_ancestor, is_reparse_point, is_safe_user_path};
 use std::fs::{self, File, OpenOptions};
@@ -127,9 +127,10 @@ impl ConfigStore {
 }
 
 pub fn sanitize_config(cfg: &mut AppConfig) {
+    let prev_schema = cfg.schema_version;
     // One-time v1 -> v2 migration: clean desktop by default (hide raw desktop icons)
     // and route all new desktop items / installed apps into the "New Items" Pane.
-    if cfg.schema_version < 2 {
+    if prev_schema < 2 {
         cfg.behavior.hide_native_desktop_icons = true;
         cfg.behavior.route_new_to_inbox = true;
     }
@@ -167,6 +168,28 @@ pub fn sanitize_config(cfg: &mut AppConfig) {
     }
     cfg.panes
         .retain(|p| !(p.kind == PaneKind::DesktopPin && p.items.is_empty()));
+
+    // One-time v2 -> v3 migration: include Recycle Bin so users with hidden native desktop icons
+    // still have 1-click Recycle Bin access (and can right-click -> Place on Desktop if desired).
+    if prev_schema < 3 && cfg.first_run_completed {
+        let has_bin = cfg
+            .panes
+            .iter()
+            .any(|p| p.items.iter().any(|i| i.is_recycle_bin()));
+        if !has_bin {
+            let target_idx = cfg
+                .panes
+                .iter()
+                .position(|p| p.kind == PaneKind::VirtualGroup && p.title.eq_ignore_ascii_case("Folders"))
+                .or_else(|| cfg.panes.iter().position(|p| p.kind == PaneKind::VirtualGroup));
+            if let Some(idx) = target_idx {
+                let target = &mut cfg.panes[idx];
+                if target.items.len() < MAX_ITEMS_PER_PANE {
+                    target.items.insert(0, PaneItem::recycle_bin());
+                }
+            }
+        }
+    }
 
     cfg.rules.truncate(MAX_RULES);
     for rule in &mut cfg.rules {

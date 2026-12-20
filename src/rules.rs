@@ -1,7 +1,7 @@
 use crate::config::{MAX_ITEMS_PER_PANE, MAX_PANES};
 use crate::model::{
     AccentTint, AppConfig, AutoSortRule, PaneItem, PaneKind, PaneModel, SortOrder,
-    NEW_ITEMS_PANE_TITLE, SNAP_GRID_PX,
+    NEW_ITEMS_PANE_TITLE, RECYCLE_BIN_VIRTUAL_PATH, SNAP_GRID_PX,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -41,6 +41,9 @@ pub fn has_reparse_ancestor(path: &Path) -> bool {
 /// - No NTFS Alternate Data Streams (`:` after drive prefix)
 /// - No reserved DOS device filenames (including trailing spaces/dots variants like `CON .txt`)
 pub fn is_safe_user_path(raw: &str) -> bool {
+    if raw == RECYCLE_BIN_VIRTUAL_PATH {
+        return true;
+    }
     if raw.is_empty() || raw.len() > 4096 || raw.chars().any(|c| c.is_control()) {
         return false;
     }
@@ -354,6 +357,19 @@ pub fn build_starter_panes(cfg: &AppConfig, work_x: i32, work_y: i32, work_w: i3
         }
     }
 
+    // Ensure native Windows Recycle Bin is always reachable (right-click -> Place on Desktop to pin outside Panes).
+    let bin_idx = panes
+        .iter()
+        .position(|p| p.kind == PaneKind::VirtualGroup && p.title.eq_ignore_ascii_case("Folders"))
+        .or_else(|| panes.iter().position(|p| p.kind == PaneKind::VirtualGroup));
+    if let Some(idx) = bin_idx {
+        let target_pane = &mut panes[idx];
+        if !target_pane.items.iter().any(|i| i.is_recycle_bin()) {
+            target_pane.items.push(PaneItem::recycle_bin());
+            sort_items(&mut target_pane.items, target_pane.sort_order);
+        }
+    }
+
     panes
 }
 
@@ -609,6 +625,9 @@ mod tests {
     fn path_security_rejects_device_unc_traversal_and_ads() {
         assert!(is_safe_user_path(r"C:\Users\Alice\Desktop\Notes.txt"));
         assert!(is_safe_user_path(r"D:\Projects\Muntin"));
+        assert!(is_safe_user_path(RECYCLE_BIN_VIRTUAL_PATH));
+        assert!(!is_safe_user_path("shell:Startup"));
+        assert!(!is_safe_user_path("shell:RecycleBinFolder\\evil"));
         assert!(!is_safe_user_path(r"\\evil-server\share\payload.lnk"));
         assert!(!is_safe_user_path(r"\\.\COM1"));
         assert!(!is_safe_user_path(r"\\?\C:\Windows\System32"));

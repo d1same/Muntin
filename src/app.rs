@@ -4,10 +4,10 @@
 
 use crate::config::{ConfigStore, MAX_ITEMS_PER_PANE, MAX_PANES};
 use crate::desktop::{
-    are_native_desktop_icons_visible, collect_diagnostics, is_desktop_shell_hwnd,
+    are_native_desktop_icons_visible, collect_diagnostics, empty_recycle_bin, is_desktop_shell_hwnd,
     monitor_topology_signature, pick_file_dialog, pick_folder_dialog, primary_work_area,
-    safe_open_item, safe_open_store_updates_url, safe_reveal_in_explorer, safe_show_properties,
-    set_native_desktop_icons_visible, to_wide, trim_working_set,
+    safe_open_item, safe_open_store_updates_url, safe_recycle_items, safe_reveal_in_explorer,
+    safe_show_properties, set_native_desktop_icons_visible, to_wide, trim_working_set,
 };
 use crate::error::Result;
 use crate::icon_cache::IconCache;
@@ -15,7 +15,7 @@ use crate::installer::open_windows_startup_settings;
 use crate::model::{
     AccentTint, AppConfig, LayoutSnapshot, PaneBounds, PaneItem, PaneKind, PaneModel,
     DESKTOP_PIN_HEIGHT, DESKTOP_PIN_WIDTH, MAX_PANE_HEIGHT, MAX_PANE_WIDTH, MIN_PANE_HEIGHT,
-    MIN_PANE_WIDTH,
+    MIN_PANE_WIDTH, RECYCLE_BIN_VIRTUAL_PATH,
 };
 use crate::pane_window::{PaneAction, PaneWindow, SnapBoundsFn};
 use crate::renderer::GraphicsContext;
@@ -28,9 +28,9 @@ use crate::search_overlay::SearchOverlay;
 use crate::settings_window::{SettingsEvent, SettingsWindow};
 use crate::tray::{
     TrayIcon, TRAY_CMD_CHECK_UPDATES, TRAY_CMD_NEW_PANE, TRAY_CMD_NEW_PORTAL,
-    TRAY_CMD_PAGE_BASE, TRAY_CMD_PEEK, TRAY_CMD_QUIT, TRAY_CMD_REIMPORT_DESKTOP,
-    TRAY_CMD_RESTORE_SNAPSHOT, TRAY_CMD_SAVE_SNAPSHOT, TRAY_CMD_SEARCH, TRAY_CMD_SETTINGS,
-    TRAY_CMD_TOGGLE_HIDE_PANES, TRAY_CMD_TOGGLE_NATIVE_ICONS, WM_TRAY_CALLBACK,
+    TRAY_CMD_OPEN_RECYCLE_BIN, TRAY_CMD_PAGE_BASE, TRAY_CMD_PEEK, TRAY_CMD_QUIT,
+    TRAY_CMD_REIMPORT_DESKTOP, TRAY_CMD_RESTORE_SNAPSHOT, TRAY_CMD_SAVE_SNAPSHOT, TRAY_CMD_SEARCH,
+    TRAY_CMD_SETTINGS, TRAY_CMD_TOGGLE_HIDE_PANES, TRAY_CMD_TOGGLE_NATIVE_ICONS, WM_TRAY_CALLBACK,
 };
 use crate::updater::{
     check_for_updates, is_store_managed_updates, UpdateCheckOutcome, UpdateInfo,
@@ -895,10 +895,61 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
                     changed = true;
                 }
             }
+            PaneAction::EmptyRecycleBin => {
+                let _ = empty_recycle_bin(st.controller_hwnd);
+            }
+            PaneAction::RecycleItems { pane_id, paths } => {
+                if let Ok(true) = safe_recycle_items(st.controller_hwnd, &paths) {
+                    if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                        match pane.kind {
+                            PaneKind::FolderPortal => {
+                                refresh_portal_pane(pane);
+                                if let Some(win) = st.panes.get(&pane_id) {
+                                    win.sync_model(pane, &st.cfg.appearance);
+                                }
+                            }
+                            PaneKind::VirtualGroup => {
+                                pane.items.retain(|i| {
+                                    i.is_recycle_bin() || Path::new(&i.path).exists()
+                                });
+                                if let Some(win) = st.panes.get(&pane_id) {
+                                    win.sync_model(pane, &st.cfg.appearance);
+                                }
+                                changed = true;
+                            }
+                            PaneKind::DesktopPin => {
+                                let gone = pane
+                                    .items
+                                    .first()
+                                    .map(|i| !i.is_recycle_bin() && !Path::new(&i.path).exists())
+                                    .unwrap_or(true);
+                                if gone {
+                                    st.panes.remove(&pane_id);
+                                    st.cfg.panes.retain(|p| p.id != pane_id);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             PaneAction::RemoveItem { pane_id, path } => {
                 if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
                     if pane.kind == PaneKind::VirtualGroup {
                         pane.items.retain(|i| !i.path.eq_ignore_ascii_case(&path));
+                        if let Some(win) = st.panes.get(&pane_id) {
+                            win.sync_model(pane, &st.cfg.appearance);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            PaneAction::RemoveItems { pane_id, paths } => {
+                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                    if pane.kind == PaneKind::VirtualGroup {
+                        pane.items.retain(|i| {
+                            !paths.iter().any(|p| p.eq_ignore_ascii_case(&i.path))
+                        });
                         if let Some(win) = st.panes.get(&pane_id) {
                             win.sync_model(pane, &st.cfg.appearance);
                         }
@@ -1152,6 +1203,9 @@ unsafe fn handle_tray_command(st: &mut AppState, cmd: u32) {
     match cmd {
         TRAY_CMD_NEW_PANE => create_new_pane(st),
         TRAY_CMD_NEW_PORTAL => create_new_folder_portal(st),
+        TRAY_CMD_OPEN_RECYCLE_BIN => {
+            let _ = safe_open_item(RECYCLE_BIN_VIRTUAL_PATH);
+        }
         TRAY_CMD_SEARCH => st.search.toggle(&st.cfg),
         TRAY_CMD_PEEK => {
             st.peek_active = !st.peek_active;
