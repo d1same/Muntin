@@ -317,6 +317,27 @@ fn sanitize_pane(pane: &mut PaneModel, page_count: usize) {
             .take(128)
             .collect();
     }
+
+    // Sanitize per-Pane format filter extensions & keyword
+    let cleaned_exts = crate::model::PaneFilter::parse_extensions_csv(
+        &pane.filter.extensions.join(","),
+    );
+    pane.filter.extensions = cleaned_exts;
+    pane.filter.name_contains = pane
+        .filter
+        .name_contains
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(48)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if !pane.filter.include_folders && !pane.filter.include_files {
+        pane.filter.include_files = true;
+    }
+    if pane.kind == PaneKind::DesktopPin {
+        pane.filter = crate::model::PaneFilter::default();
+    }
 }
 
 fn dirs_local_app_data() -> Result<PathBuf> {

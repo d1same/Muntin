@@ -31,6 +31,8 @@ pub const TRAY_CMD_SETTINGS: u32 = 3010;
 pub const TRAY_CMD_CHECK_UPDATES: u32 = 3011;
 pub const TRAY_CMD_QUIT: u32 = 3012;
 pub const TRAY_CMD_OPEN_RECYCLE_BIN: u32 = 3013;
+pub const TRAY_CMD_REORGANIZE: u32 = 3014;
+pub const TRAY_CMD_TIDY_LAYOUT: u32 = 3015;
 pub const TRAY_CMD_PAGE_BASE: u32 = 3100;
 
 pub struct TrayIcon {
@@ -104,6 +106,8 @@ impl TrayIcon {
                 append(menu.0, TRAY_CMD_RESTORE_SNAPSHOT, "Restore Latest Snapshot");
             }
             append(menu.0, TRAY_CMD_REIMPORT_DESKTOP, "Sync New Desktop Items");
+            append(menu.0, TRAY_CMD_REORGANIZE, "Re-Organize Desktop by Pane Rules");
+            append(menu.0, TRAY_CMD_TIDY_LAYOUT, "Tidy Pane Layout (Align Grid)");
             let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
 
             append(menu.0, TRAY_CMD_SETTINGS, "Muntin Studio & Settings...");

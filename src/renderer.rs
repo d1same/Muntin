@@ -500,20 +500,18 @@ impl PaneRenderer {
     ) -> Result<()> {
         self.ensure_target(gfx, hwnd)?;
 
-        // Clone filtered items into an owned Vec BEFORE any COM icon extraction so a nested STA
-        // message pump cannot invalidate borrowed references into `state.pane.items`.
-        let filtered: Vec<crate::model::PaneItem> = if state.filter_text.is_empty() {
-            state.pane.items.clone()
-        } else {
-            let q = state.filter_text.to_ascii_lowercase();
-            state
-                .pane
-                .items
-                .iter()
-                .filter(|item| item.display_name.to_ascii_lowercase().contains(&q))
-                .cloned()
-                .collect()
-        };
+        // Apply per-Pane format/folder/keyword filter + inline type-to-filter BEFORE COM icon extraction
+        let q_lower = state.filter_text.to_ascii_lowercase();
+        let filtered: Vec<crate::model::PaneItem> = state
+            .pane
+            .items
+            .iter()
+            .filter(|item| state.pane.filter.matches_item(item))
+            .filter(|item| {
+                q_lower.is_empty() || item.display_name.to_ascii_lowercase().contains(&q_lower)
+            })
+            .cloned()
+            .collect();
 
         // Prune stale Direct2D bitmaps so VRAM/RAM stays minimal when items are removed.
         let active_keys: HashSet<String> = state
@@ -753,11 +751,21 @@ impl PaneRenderer {
             if state.pane.locked {
                 title_str.push_str("  [Locked]");
             }
-            let title_right = if state.appearance.show_item_counts {
-                (w - 122.0).max(48.0)
+            // Optional format filter badge pill (e.g. `.PDF`, `IMAGES`, `FOLDERS`, `CODE`)
+            let filter_badge = state.pane.filter.badge_label();
+            let sel_count = state.selected_paths.len();
+            let count_pill_w = if state.appearance.show_item_counts && w > 190.0 {
+                if sel_count > 1 { 46.0 } else { 28.0 }
             } else {
-                (w - 92.0).max(48.0)
+                0.0
             };
+            let filter_pill_w = if filter_badge.is_some() && w > 240.0 {
+                58.0
+            } else {
+                0.0
+            };
+            let pills_total_w = count_pill_w + if filter_pill_w > 0.0 { filter_pill_w + 6.0 } else { 0.0 };
+            let title_right = (w - 92.0 - pills_total_w).max(48.0);
             let title_rect = rect_f(28.0, 0.0, title_right, HEADER_HEIGHT_DIP);
             draw_text(
                 rt,
@@ -768,16 +776,55 @@ impl PaneRenderer {
                 palette.text_primary,
             );
 
+            // Format filter pill (left of item count pill)
+            if let Some(ref badge) = filter_badge {
+                if filter_pill_w > 0.0 {
+                    let right_edge = w - 88.0 - if count_pill_w > 0.0 { count_pill_w + 6.0 } else { 0.0 };
+                    let badge_rect = rect_f(
+                        right_edge - filter_pill_w,
+                        9.0,
+                        right_edge,
+                        HEADER_HEIGHT_DIP - 9.0,
+                    );
+                    brush.SetColor(&rgba(ar, ag, ab, 0.24));
+                    rt.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: badge_rect,
+                            radiusX: 9.0,
+                            radiusY: 9.0,
+                        },
+                        brush,
+                    );
+                    brush.SetColor(&rgba(ar, ag, ab, 0.55));
+                    rt.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: badge_rect,
+                            radiusX: 9.0,
+                            radiusY: 9.0,
+                        },
+                        brush,
+                        0.9,
+                        None,
+                    );
+                    draw_text(
+                        rt,
+                        badge,
+                        &gfx.fmt_badge,
+                        &badge_rect,
+                        brush,
+                        palette.text_primary,
+                    );
+                }
+            }
+
             // Item count (or active multi-selection count) pill
-            if state.appearance.show_item_counts && w > 190.0 {
-                let sel_count = state.selected_paths.len();
+            if count_pill_w > 0.0 {
                 let count_text = if sel_count > 1 {
                     format!("{sel_count} sel")
                 } else {
                     format!("{}", filtered.len())
                 };
-                let pill_w = if sel_count > 1 { 46.0 } else { 28.0 };
-                let pill_rect = rect_f(w - 88.0 - pill_w, 9.0, w - 88.0, HEADER_HEIGHT_DIP - 9.0);
+                let pill_rect = rect_f(w - 88.0 - count_pill_w, 9.0, w - 88.0, HEADER_HEIGHT_DIP - 9.0);
                 brush.SetColor(if sel_count > 1 {
                     &rgba(ar, ag, ab, 0.28)
                 } else {
@@ -875,6 +922,8 @@ impl PaneRenderer {
                 if filtered.is_empty() {
                     let empty_msg = if !state.filter_text.is_empty() {
                         "No matching items"
+                    } else if state.pane.filter.is_active() {
+                        "No matching file types yet — right-click header to edit filter"
                     } else if state.pane.kind == PaneKind::FolderPortal {
                         "Folder is empty — drop files here"
                     } else {

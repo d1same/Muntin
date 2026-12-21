@@ -13,24 +13,27 @@ use crate::error::Result;
 use crate::icon_cache::IconCache;
 use crate::installer::open_windows_startup_settings;
 use crate::model::{
-    AccentTint, AppConfig, LayoutSnapshot, PaneBounds, PaneItem, PaneKind, PaneModel,
+    AccentTint, AppConfig, FormatPreset, LayoutSnapshot, PaneBounds, PaneItem, PaneKind, PaneModel,
     DESKTOP_PIN_HEIGHT, DESKTOP_PIN_WIDTH, MAX_PANE_HEIGHT, MAX_PANE_WIDTH, MIN_PANE_HEIGHT,
     MIN_PANE_WIDTH, RECYCLE_BIN_VIRTUAL_PATH,
 };
-use crate::pane_window::{PaneAction, PaneWindow, SnapBoundsFn};
+use crate::pane_editor::show_pane_editor_dialog;
+use crate::pane_window::{PaneAction, PaneListRef, PaneWindow, SnapBoundsFn};
 use crate::renderer::GraphicsContext;
 use crate::rules::{
-    build_starter_panes, desktop_directories, ensure_new_items_pane, friendly_display_name,
-    has_reparse_ancestor, is_reparse_point, is_safe_user_path, refresh_portal_pane,
-    route_new_desktop_items, scan_directory_items, snap_pane_position, sort_items,
+    auto_tidy_active_page, build_starter_panes, desktop_directories, ensure_new_items_pane,
+    friendly_display_name, has_reparse_ancestor, is_reparse_point, is_safe_user_path,
+    refresh_portal_pane, reorganize_panes_by_smart_filters, route_new_desktop_items,
+    scan_directory_items, snap_pane_position, sort_items,
 };
 use crate::search_overlay::SearchOverlay;
 use crate::settings_window::{SettingsEvent, SettingsWindow};
 use crate::tray::{
     TrayIcon, TRAY_CMD_CHECK_UPDATES, TRAY_CMD_NEW_PANE, TRAY_CMD_NEW_PORTAL,
     TRAY_CMD_OPEN_RECYCLE_BIN, TRAY_CMD_PAGE_BASE, TRAY_CMD_PEEK, TRAY_CMD_QUIT,
-    TRAY_CMD_REIMPORT_DESKTOP, TRAY_CMD_RESTORE_SNAPSHOT, TRAY_CMD_SAVE_SNAPSHOT, TRAY_CMD_SEARCH,
-    TRAY_CMD_SETTINGS, TRAY_CMD_TOGGLE_HIDE_PANES, TRAY_CMD_TOGGLE_NATIVE_ICONS, WM_TRAY_CALLBACK,
+    TRAY_CMD_REIMPORT_DESKTOP, TRAY_CMD_REORGANIZE, TRAY_CMD_RESTORE_SNAPSHOT,
+    TRAY_CMD_SAVE_SNAPSHOT, TRAY_CMD_SEARCH, TRAY_CMD_SETTINGS, TRAY_CMD_TIDY_LAYOUT,
+    TRAY_CMD_TOGGLE_HIDE_PANES, TRAY_CMD_TOGGLE_NATIVE_ICONS, WM_TRAY_CALLBACK,
 };
 use crate::updater::{
     check_for_updates, is_store_managed_updates, UpdateCheckOutcome, UpdateInfo,
@@ -76,17 +79,6 @@ const HK_QUICK_HIDE: i32 = 3;
 const HK_PAGE_PREV: i32 = 4;
 const HK_PAGE_NEXT: i32 = 5;
 
-const PRESET_TITLES: &[&str] = &[
-    "Apps",
-    "Workspace",
-    "Documents",
-    "Folders",
-    "Media",
-    "Tools",
-    "Quick Access",
-    "Archive",
-];
-
 const MAX_PORTAL_DROP_COPY_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB safety cap per dropped file
 
 static CONTROLLER_HWND_GLOBAL: AtomicIsize = AtomicIsize::new(0);
@@ -128,6 +120,7 @@ struct AppState {
     gfx: Rc<GraphicsContext>,
     icon_cache: Rc<RefCell<IconCache>>,
     pane_actions: Rc<RefCell<Vec<PaneAction>>>,
+    pane_list: PaneListRef,
     settings_events: Rc<RefCell<Vec<SettingsEvent>>>,
     panes: HashMap<String, PaneWindow>,
     tray: Option<TrayIcon>,
@@ -173,6 +166,7 @@ impl MuntinApp {
         let gfx = Rc::new(GraphicsContext::new()?);
         let icon_cache = Rc::new(RefCell::new(IconCache::new()));
         let pane_actions = Rc::new(RefCell::new(Vec::new()));
+        let pane_list: PaneListRef = Rc::new(RefCell::new(Vec::new()));
         let settings_events = Rc::new(RefCell::new(Vec::new()));
 
         let cls = to_wide(CONTROLLER_CLASS);
@@ -217,6 +211,7 @@ impl MuntinApp {
             gfx,
             icon_cache,
             pane_actions,
+            pane_list,
             settings_events,
             panes: HashMap::new(),
             tray,
@@ -528,8 +523,19 @@ unsafe fn rebuild_watchers(st: &mut AppState) {
     }
 }
 
+fn refresh_pane_list_snapshot(st: &AppState) {
+    let mut list = st.pane_list.borrow_mut();
+    list.clear();
+    for p in &st.cfg.panes {
+        if p.kind == PaneKind::VirtualGroup {
+            list.push((p.id.clone(), p.title.clone()));
+        }
+    }
+}
+
 unsafe fn rebuild_all_panes(st: &mut AppState) {
     st.panes.clear();
+    refresh_pane_list_snapshot(st);
     let panes_snapshot = st.cfg.panes.clone();
     let snap_shared = build_snap_closure(&st.cfg);
 
@@ -541,6 +547,7 @@ unsafe fn rebuild_all_panes(st: &mut AppState) {
             Rc::clone(&st.icon_cache),
             Rc::clone(&st.pane_actions),
             Rc::clone(&snap_shared),
+            Rc::clone(&st.pane_list),
         ) {
             let show = !st.cfg.panes_hidden && pane.page == st.cfg.active_page;
             win.set_visible(show);
@@ -584,6 +591,7 @@ unsafe fn sync_pane_visibility(st: &mut AppState) {
 
 unsafe fn save_config_now(st: &mut AppState) {
     st.dirty_config = false;
+    refresh_pane_list_snapshot(st);
     let _ = st.store.save(&st.cfg);
     st.settings
         .refresh(&st.cfg, st.icon_cache.borrow().len());
@@ -733,11 +741,71 @@ unsafe fn create_new_pane(st: &mut AppState) {
         Rc::clone(&st.icon_cache),
         Rc::clone(&st.pane_actions),
         snap,
+        Rc::clone(&st.pane_list),
     ) {
         st.panes.insert(id, win);
     }
     st.cfg.panes_hidden = false;
     sync_pane_visibility(st);
+    save_config_now(st);
+}
+
+unsafe fn create_smart_pane(st: &mut AppState, preset: FormatPreset) {
+    if st.cfg.panes.len() >= MAX_PANES {
+        return;
+    }
+    let work_area = primary_work_area();
+    let (wx, wy, _, _) = work_area;
+    let offset = (st.cfg.panes.len() as i32 % 6) * 28;
+    let mut pane = PaneModel::new_virtual(
+        preset.default_pane_title(),
+        wx + 48 + offset,
+        wy + 48 + offset,
+        360,
+        264,
+    );
+    pane.page = st.cfg.active_page;
+    pane.accent = preset.default_accent();
+    pane.filter = preset.to_filter(preset != FormatPreset::All);
+    let new_id = pane.id.clone();
+    st.cfg.panes.push(pane);
+
+    let mut touched = reorganize_panes_by_smart_filters(&mut st.cfg, work_area);
+    if !touched.contains(&new_id) {
+        touched.push(new_id);
+    }
+    st.cfg.panes_hidden = false;
+    sync_or_spawn_panes(st, &touched);
+    save_config_now(st);
+}
+
+unsafe fn edit_pane_rules_for_id(st: &mut AppState, pane_id: &str) {
+    let Some(pane_snapshot) = st.cfg.panes.iter().find(|p| p.id == pane_id).cloned() else {
+        return;
+    };
+    let Some(edited) = show_pane_editor_dialog(st.controller_hwnd, &pane_snapshot) else {
+        return;
+    };
+    let mut run_smart_reorg = false;
+    if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+        pane.title = edited.title;
+        pane.filter = edited.filter;
+        if pane.kind == PaneKind::FolderPortal {
+            refresh_portal_pane(pane);
+        } else if pane.kind == PaneKind::VirtualGroup
+            && pane.filter.auto_collect_desktop
+            && pane.filter.is_active()
+        {
+            run_smart_reorg = true;
+        }
+        if let Some(win) = st.panes.get(pane_id) {
+            win.sync_model(pane, &st.cfg.appearance);
+        }
+    }
+    if run_smart_reorg {
+        let touched = reorganize_panes_by_smart_filters(&mut st.cfg, primary_work_area());
+        sync_or_spawn_panes(st, &touched);
+    }
     save_config_now(st);
 }
 
@@ -768,6 +836,7 @@ unsafe fn create_new_folder_portal(st: &mut AppState) {
         Rc::clone(&st.icon_cache),
         Rc::clone(&st.pane_actions),
         snap,
+        Rc::clone(&st.pane_list),
     ) {
         st.panes.insert(id, win);
     }
@@ -1066,19 +1135,107 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
                     }
                 }
             }
-            PaneAction::CyclePresetTitle { pane_id } => {
-                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
-                    let cur = PRESET_TITLES
+            PaneAction::MoveItemsToPane {
+                src_pane_id,
+                dst_pane_id,
+                paths,
+            } => {
+                if src_pane_id != dst_pane_id {
+                    let moved_items: Vec<PaneItem> = st
+                        .cfg
+                        .panes
                         .iter()
-                        .position(|t| t.eq_ignore_ascii_case(&pane.title))
-                        .map(|i| (i + 1) % PRESET_TITLES.len())
-                        .unwrap_or(0);
-                    pane.title = PRESET_TITLES[cur].to_string();
+                        .find(|p| p.id == src_pane_id)
+                        .map(|p| {
+                            p.items
+                                .iter()
+                                .filter(|i| paths.iter().any(|mp| mp.eq_ignore_ascii_case(&i.path)))
+                                .cloned()
+                                .collect()
+                        })
+                        .unwrap_or_default();
+
+                    if !moved_items.is_empty() {
+                        if let Some(dst) = st.cfg.panes.iter_mut().find(|p| p.id == dst_pane_id) {
+                            if dst.kind == PaneKind::VirtualGroup {
+                                for item in &moved_items {
+                                    if dst.items.len() >= MAX_ITEMS_PER_PANE {
+                                        break;
+                                    }
+                                    if !dst
+                                        .items
+                                        .iter()
+                                        .any(|i| i.path.eq_ignore_ascii_case(&item.path))
+                                    {
+                                        dst.items.push(item.clone());
+                                    }
+                                }
+                                sort_items(&mut dst.items, dst.sort_order);
+                                if let Some(win) = st.panes.get(&dst_pane_id) {
+                                    win.sync_model(dst, &st.cfg.appearance);
+                                }
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            if let Some(src) =
+                                st.cfg.panes.iter_mut().find(|p| p.id == src_pane_id)
+                            {
+                                if src.kind == PaneKind::VirtualGroup {
+                                    src.items.retain(|i| {
+                                        !paths.iter().any(|mp| mp.eq_ignore_ascii_case(&i.path))
+                                    });
+                                    if let Some(win) = st.panes.get(&src_pane_id) {
+                                        win.sync_model(src, &st.cfg.appearance);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            PaneAction::ApplyFormatPreset { pane_id, preset } => {
+                let mut run_smart_reorg = false;
+                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                    let is_virtual = pane.kind == PaneKind::VirtualGroup;
+                    pane.filter = preset.to_filter(is_virtual && preset != FormatPreset::All);
+                    if pane.kind == PaneKind::FolderPortal {
+                        refresh_portal_pane(pane);
+                    } else if is_virtual && pane.filter.auto_collect_desktop {
+                        run_smart_reorg = true;
+                    }
                     if let Some(win) = st.panes.get(&pane_id) {
                         win.sync_model(pane, &st.cfg.appearance);
                     }
                     changed = true;
                 }
+                if run_smart_reorg {
+                    let touched =
+                        reorganize_panes_by_smart_filters(&mut st.cfg, primary_work_area());
+                    sync_or_spawn_panes(st, &touched);
+                }
+            }
+            PaneAction::ToggleAutoCollect { pane_id } => {
+                let mut run_smart_reorg = false;
+                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                    if pane.kind == PaneKind::VirtualGroup {
+                        pane.filter.auto_collect_desktop = !pane.filter.auto_collect_desktop;
+                        run_smart_reorg =
+                            pane.filter.auto_collect_desktop && pane.filter.is_active();
+                        if let Some(win) = st.panes.get(&pane_id) {
+                            win.sync_model(pane, &st.cfg.appearance);
+                        }
+                        changed = true;
+                    }
+                }
+                if run_smart_reorg {
+                    let touched =
+                        reorganize_panes_by_smart_filters(&mut st.cfg, primary_work_area());
+                    sync_or_spawn_panes(st, &touched);
+                }
+            }
+            PaneAction::EditPaneRules { pane_id } => {
+                edit_pane_rules_for_id(st, &pane_id);
             }
             PaneAction::DeletePane { pane_id } => {
                 st.panes.remove(&pane_id);
@@ -1149,7 +1306,19 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
                 let _ = open_windows_startup_settings();
             }
             SettingsEvent::NewPane => create_new_pane(st),
+            SettingsEvent::NewSmartPane(preset) => create_smart_pane(st, preset),
             SettingsEvent::NewFolderPortal => create_new_folder_portal(st),
+            SettingsEvent::EditPaneRules(pane_id) => edit_pane_rules_for_id(st, &pane_id),
+            SettingsEvent::ReorganizeDesktop => {
+                let touched = reorganize_panes_by_smart_filters(&mut st.cfg, primary_work_area());
+                sync_or_spawn_panes(st, &touched);
+                changed = true;
+            }
+            SettingsEvent::TidyLayout => {
+                let touched = auto_tidy_active_page(&mut st.cfg, primary_work_area());
+                sync_or_spawn_panes(st, &touched);
+                changed = true;
+            }
             SettingsEvent::SaveSnapshot => save_snapshot(st, "Manual Snapshot".to_string()),
             SettingsEvent::CheckUpdates => trigger_update_check(st),
             SettingsEvent::OpenUpdateRelease => open_pending_update_release(st),
@@ -1187,6 +1356,7 @@ unsafe fn sync_or_spawn_panes(st: &mut AppState, pane_ids: &[String]) {
                 Rc::clone(&st.icon_cache),
                 Rc::clone(&st.pane_actions),
                 snap,
+                Rc::clone(&st.pane_list),
             ) {
                 let show = !st.cfg.panes_hidden && pane.page == st.cfg.active_page;
                 win.set_visible(show);
@@ -1232,6 +1402,16 @@ unsafe fn handle_tray_command(st: &mut AppState, cmd: u32) {
         TRAY_CMD_RESTORE_SNAPSHOT => restore_snapshot_by_sig_or_latest(st, None),
         TRAY_CMD_REIMPORT_DESKTOP => {
             let touched = route_new_desktop_items(&mut st.cfg, primary_work_area());
+            sync_or_spawn_panes(st, &touched);
+            save_config_now(st);
+        }
+        TRAY_CMD_REORGANIZE => {
+            let touched = reorganize_panes_by_smart_filters(&mut st.cfg, primary_work_area());
+            sync_or_spawn_panes(st, &touched);
+            save_config_now(st);
+        }
+        TRAY_CMD_TIDY_LAYOUT => {
+            let touched = auto_tidy_active_page(&mut st.cfg, primary_work_area());
             sync_or_spawn_panes(st, &touched);
             save_config_now(st);
         }

@@ -231,6 +231,59 @@ pub fn sort_items(items: &mut [PaneItem], order: SortOrder) {
                     })
             });
         }
+        SortOrder::ByExtension => {
+            items.sort_by(|a, b| {
+                let ext_a = if a.is_dir {
+                    String::new()
+                } else {
+                    Path::new(&a.path)
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                        .unwrap_or_default()
+                };
+                let ext_b = if b.is_dir {
+                    String::new()
+                } else {
+                    Path::new(&b.path)
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                        .unwrap_or_default()
+                };
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.is_dir.cmp(&a.is_dir))
+                    .then_with(|| ext_a.cmp(&ext_b))
+                    .then_with(|| {
+                        a.display_name
+                            .to_ascii_lowercase()
+                            .cmp(&b.display_name.to_ascii_lowercase())
+                    })
+            });
+        }
+        SortOrder::DateModifiedDesc => {
+            let mut keyed: Vec<(bool, u64, String, PaneItem)> = items
+                .iter()
+                .cloned()
+                .map(|item| {
+                    let mtime = fs::metadata(&item.path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let name_lc = item.display_name.to_ascii_lowercase();
+                    (item.pinned, mtime, name_lc, item)
+                })
+                .collect();
+            keyed.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            for (dst, (_, _, _, src)) in items.iter_mut().zip(keyed) {
+                *dst = src;
+            }
+        }
     }
 }
 
@@ -385,6 +438,9 @@ pub fn refresh_portal_pane(pane: &mut PaneModel) -> bool {
         return false;
     }
     let mut fresh = scan_directory_items(Path::new(portal_path), 256);
+    if pane.filter.is_active() {
+        fresh.retain(|item| pane.filter.matches_item(item));
+    }
     sort_items(&mut fresh, pane.sort_order);
 
     let changed = fresh.len() != pane.items.len()
@@ -433,10 +489,33 @@ pub fn ensure_new_items_pane(cfg: &mut AppConfig, work_area: (i32, i32, i32, i32
     Some(cfg.panes.len() - 1)
 }
 
+/// Finds the best matching Smart Pane (`VirtualGroup` with `auto_collect_desktop == true` and an
+/// active format/folder/keyword filter). Highest filter specificity wins (e.g. `.pdf` beats Docs).
+pub fn find_smart_pane_target(cfg: &AppConfig, item: &PaneItem) -> Option<usize> {
+    let mut best: Option<(u32, usize)> = None;
+    for (idx, pane) in cfg.panes.iter().enumerate() {
+        if pane.kind != PaneKind::VirtualGroup
+            || !pane.filter.auto_collect_desktop
+            || !pane.filter.is_active()
+            || pane.items.len() >= MAX_ITEMS_PER_PANE
+        {
+            continue;
+        }
+        if pane.filter.matches_item(item) {
+            let spec = pane.filter.specificity();
+            if best.map(|(best_s, _)| spec > best_s).unwrap_or(true) {
+                best = Some((spec, idx));
+            }
+        }
+    }
+    best.map(|(_, idx)| idx)
+}
+
 /// Routes candidate desktop items into Panes.
-/// By default (`route_new_to_inbox == true`), every new desktop item or installed app goes into
-/// the `"New Items"` Pane (auto-created on demand). Items manually pinned on the desktop
-/// (`PaneKind::DesktopPin`) are never pulled back into a Pane.
+/// Priority:
+/// 1. Manually pinned desktop items (`DesktopPin`) are never touched.
+/// 2. Matching Smart Panes (`auto_collect_desktop == true`), highest specificity first.
+/// 3. Fallback: `"New Items"` Pane (default `route_new_to_inbox == true`) or legacy category rules.
 pub fn route_candidate_items(
     cfg: &mut AppConfig,
     candidates: Vec<PaneItem>,
@@ -459,18 +538,20 @@ pub fn route_candidate_items(
             continue;
         }
 
-        let target_idx = if cfg.behavior.route_new_to_inbox {
-            ensure_new_items_pane(cfg, work_area)
-        } else {
-            let matched_title = match_rule_target(&cfg.rules, &item);
-            matched_title
-                .and_then(|title| {
-                    cfg.panes.iter().position(|p| {
-                        p.kind == PaneKind::VirtualGroup && p.title.eq_ignore_ascii_case(title)
+        let target_idx = find_smart_pane_target(cfg, &item).or_else(|| {
+            if cfg.behavior.route_new_to_inbox {
+                ensure_new_items_pane(cfg, work_area)
+            } else {
+                let matched_title = match_rule_target(&cfg.rules, &item);
+                matched_title
+                    .and_then(|title| {
+                        cfg.panes.iter().position(|p| {
+                            p.kind == PaneKind::VirtualGroup && p.title.eq_ignore_ascii_case(title)
+                        })
                     })
-                })
-                .or_else(|| ensure_new_items_pane(cfg, work_area))
-        };
+                    .or_else(|| ensure_new_items_pane(cfg, work_area))
+            }
+        });
 
         if let Some(idx) = target_idx {
             let pane = &mut cfg.panes[idx];
@@ -483,6 +564,103 @@ pub fn route_candidate_items(
                 touched.push(pane.id.clone());
             }
         }
+    }
+    touched
+}
+
+/// Sweeps existing non-pinned items across unlocked VirtualGroup Panes into their best-matching
+/// Smart Pane (respecting manually pinned items, Recycle Bin, and DesktopPins).
+/// Returns IDs of all modified Panes.
+pub fn reorganize_panes_by_smart_filters(
+    cfg: &mut AppConfig,
+    work_area: (i32, i32, i32, i32),
+) -> Vec<String> {
+    let mut touched: Vec<String> = Vec::new();
+
+    // Collect moves: (src_pane_idx, item)
+    let mut moves: Vec<(usize, usize, PaneItem)> = Vec::new();
+    for src_idx in 0..cfg.panes.len() {
+        let pane = &cfg.panes[src_idx];
+        if pane.kind != PaneKind::VirtualGroup || pane.locked {
+            continue;
+        }
+        for item in &pane.items {
+            if item.pinned || item.is_recycle_bin() {
+                continue;
+            }
+            if let Some(dst_idx) = find_smart_pane_target(cfg, item) {
+                if dst_idx != src_idx {
+                    moves.push((src_idx, dst_idx, item.clone()));
+                }
+            }
+        }
+    }
+
+    for (src_idx, dst_idx, item) in moves {
+        let path_lc = item.path.to_ascii_lowercase();
+        if cfg.panes[dst_idx].items.len() >= MAX_ITEMS_PER_PANE {
+            continue;
+        }
+        cfg.panes[src_idx]
+            .items
+            .retain(|i| i.path.to_ascii_lowercase() != path_lc);
+        if !cfg.panes[dst_idx]
+            .items
+            .iter()
+            .any(|i| i.path.to_ascii_lowercase() == path_lc)
+        {
+            cfg.panes[dst_idx].items.push(item);
+        }
+        let src_id = cfg.panes[src_idx].id.clone();
+        let dst_id = cfg.panes[dst_idx].id.clone();
+        if !touched.contains(&src_id) {
+            touched.push(src_id);
+        }
+        if !touched.contains(&dst_id) {
+            touched.push(dst_id);
+        }
+    }
+
+    for id in &touched {
+        if let Some(pane) = cfg.panes.iter_mut().find(|p| &p.id == id) {
+            sort_items(&mut pane.items, pane.sort_order);
+        }
+    }
+
+    // Also pick up any newly added desktop files right away
+    let routed = route_new_desktop_items(cfg, work_area);
+    for id in routed {
+        if !touched.contains(&id) {
+            touched.push(id);
+        }
+    }
+    touched
+}
+
+/// Neatly arranges all unlocked Panes & Portals on the active page into a balanced snapped grid.
+/// Leaves locked Panes and manual DesktopPins untouched.
+pub fn auto_tidy_active_page(cfg: &mut AppConfig, work_area: (i32, i32, i32, i32)) -> Vec<String> {
+    let (wx, wy, ww, wh) = work_area;
+    let margin = 24;
+    let gap = 18;
+    let pane_w = 360.min((ww - margin * 2).max(220));
+    let pane_h = 264.min((wh - margin * 2).max(160));
+    let cols = ((ww - margin * 2 + gap) / (pane_w + gap)).max(1) as usize;
+
+    let mut touched = Vec::new();
+    let mut slot = 0usize;
+    for pane in &mut cfg.panes {
+        if pane.page != cfg.active_page || pane.kind == PaneKind::DesktopPin || pane.locked {
+            continue;
+        }
+        let col = (slot % cols) as i32;
+        let row = (slot / cols) as i32;
+        pane.x = snap_to_grid(wx + margin + col * (pane_w + gap));
+        pane.y = snap_to_grid(wy + margin + row * (pane_h + gap)).min((wy + wh - pane_h).max(wy));
+        pane.width = pane_w;
+        pane.height = pane_h;
+        touched.push(pane.id.clone());
+        slot += 1;
     }
     touched
 }
@@ -729,5 +907,84 @@ mod tests {
         assert!(new_pane.items.iter().any(|i| i.display_name == "FreshApp"));
         assert!(new_pane.items.iter().any(|i| i.display_name == "Report.pdf"));
         assert!(!new_pane.items.iter().any(|i| i.display_name == "PinnedApp"));
+    }
+
+    #[test]
+    fn smart_pane_specificity_routes_pdfs_folders_and_keywords_precisely() {
+        use crate::model::{FormatPreset, PaneFilter};
+
+        let mut cfg = AppConfig::default();
+
+        let mut docs_pane = PaneModel::new_virtual("Documents", 24, 24, 360, 260);
+        docs_pane.filter = FormatPreset::Documents.to_filter(true);
+
+        let mut pdf_pane = PaneModel::new_virtual("PDFs", 400, 24, 360, 260);
+        pdf_pane.filter = FormatPreset::PdfsOnly.to_filter(true);
+
+        let mut invoice_pane = PaneModel::new_virtual("Invoices", 780, 24, 360, 260);
+        invoice_pane.filter = PaneFilter {
+            extensions: vec!["pdf".into()],
+            include_folders: false,
+            include_files: true,
+            name_contains: "invoice".into(),
+            auto_collect_desktop: true,
+        };
+
+        let mut folders_pane = PaneModel::new_virtual("Folders", 24, 300, 360, 260);
+        folders_pane.filter = FormatPreset::FoldersOnly.to_filter(true);
+
+        cfg.panes = vec![docs_pane, pdf_pane, invoice_pane, folders_pane];
+
+        let incoming = vec![
+            PaneItem {
+                display_name: "Invoice_2026.pdf".into(),
+                path: r"C:\Users\Alice\Desktop\Invoice_2026.pdf".into(),
+                is_dir: false,
+                pinned: false,
+            },
+            PaneItem {
+                display_name: "Handbook.pdf".into(),
+                path: r"C:\Users\Alice\Desktop\Handbook.pdf".into(),
+                is_dir: false,
+                pinned: false,
+            },
+            PaneItem {
+                display_name: "Notes.docx".into(),
+                path: r"C:\Users\Alice\Desktop\Notes.docx".into(),
+                is_dir: false,
+                pinned: false,
+            },
+            PaneItem {
+                display_name: "ClientWork".into(),
+                path: r"C:\Users\Alice\Desktop\ClientWork".into(),
+                is_dir: true,
+                pinned: false,
+            },
+            PaneItem {
+                display_name: "Photo.jpg".into(),
+                path: r"C:\Users\Alice\Desktop\Photo.jpg".into(),
+                is_dir: false,
+                pinned: false,
+            },
+        ];
+
+        let _ = route_candidate_items(&mut cfg, incoming, (0, 0, 1920, 1040));
+
+        assert_eq!(cfg.panes[2].items.len(), 1); // Invoices: Invoice_2026.pdf
+        assert_eq!(cfg.panes[2].items[0].display_name, "Invoice_2026.pdf");
+        assert_eq!(cfg.panes[1].items.len(), 1); // PDFs: Handbook.pdf
+        assert_eq!(cfg.panes[1].items[0].display_name, "Handbook.pdf");
+        assert_eq!(cfg.panes[0].items.len(), 1); // Documents: Notes.docx
+        assert_eq!(cfg.panes[0].items[0].display_name, "Notes.docx");
+        assert_eq!(cfg.panes[3].items.len(), 1); // Folders: ClientWork
+        assert_eq!(cfg.panes[3].items[0].display_name, "ClientWork");
+        // Unmatched Photo.jpg falls through to auto-created "New Items"
+        let inbox = cfg
+            .panes
+            .iter()
+            .find(|p| p.title == NEW_ITEMS_PANE_TITLE)
+            .expect("New Items fallback should receive unmatched Photo.jpg");
+        assert_eq!(inbox.items.len(), 1);
+        assert_eq!(inbox.items[0].display_name, "Photo.jpg");
     }
 }

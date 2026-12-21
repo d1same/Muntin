@@ -4,7 +4,7 @@
 use crate::desktop::{collect_diagnostics, primary_work_area, to_wide};
 use crate::error::Result;
 use crate::updater::is_store_managed_updates;
-use crate::model::{AccentTint, AppConfig, IconSizePreset, ThemePreset};
+use crate::model::{AccentTint, AppConfig, FormatPreset, IconSizePreset, PaneKind, ThemePreset};
 use crate::renderer::{draw_text, point_in_rect, rect_f, GraphicsContext};
 use crate::theme::{apply_dwm_glass, resolve_palette, rgba};
 use crate::tray::load_app_icon;
@@ -45,7 +45,11 @@ pub enum SettingsEvent {
     ToggleRouteNewToInbox,
     OpenStartupSettings,
     NewPane,
+    NewSmartPane(FormatPreset),
     NewFolderPortal,
+    EditPaneRules(String),
+    ReorganizeDesktop,
+    TidyLayout,
     SaveSnapshot,
     CheckUpdates,
     OpenUpdateRelease,
@@ -55,6 +59,7 @@ pub enum SettingsEvent {
 enum Tab {
     Appearance,
     Desktop,
+    Rules,
     System,
 }
 
@@ -412,6 +417,7 @@ unsafe fn render_settings(inner: &mut SettingsInner) {
     let tabs = [
         (Tab::Appearance, "Appearance"),
         (Tab::Desktop, "Desktop & Panes"),
+        (Tab::Rules, "Rules & Formats"),
         (Tab::System, "Updates & Health"),
     ];
     for (idx, (t, label)) in tabs.iter().enumerate() {
@@ -851,6 +857,171 @@ unsafe fn render_settings(inner: &mut SettingsInner) {
                     },
                 );
             }
+        }
+
+        Tab::Rules => {
+            draw_text(
+                rt,
+                "Smart Format Panes & Rules",
+                &inner.gfx.fmt_ui_bold,
+                &rect_f(content_l, 18.0, content_r, 44.0),
+                brush,
+                palette.text_primary,
+            );
+            draw_text(
+                rt,
+                "Create 1-click Smart Panes by file type (auto-collects matching Desktop files):",
+                &inner.gfx.fmt_badge,
+                &rect_f(content_l, 44.0, content_r, 64.0),
+                brush,
+                palette.text_secondary,
+            );
+
+            let smart_presets: [(&str, FormatPreset); 6] = [
+                ("+ PDFs", FormatPreset::PdfsOnly),
+                ("+ Images", FormatPreset::Images),
+                ("+ Folders", FormatPreset::FoldersOnly),
+                ("+ Docs", FormatPreset::Documents),
+                ("+ Code", FormatPreset::Code),
+                ("+ Archives", FormatPreset::ArchivesAndInstallers),
+            ];
+            let pw = (content_r - content_l - 16.0) / 3.0;
+            for (i, (lbl, preset)) in smart_presets.into_iter().enumerate() {
+                let col = (i % 3) as f32;
+                let row = (i / 3) as f32;
+                let x = content_l + col * (pw + 8.0);
+                let y = 70.0 + row * 38.0;
+                let r = rect_f(x, y, x + pw, y + 32.0);
+                draw_pill_button(
+                    rt,
+                    brush,
+                    &inner.gfx.fmt_badge,
+                    r,
+                    lbl,
+                    i == 0,
+                    card_bg,
+                    accent,
+                    palette.border_subtle,
+                    palette.text_primary,
+                );
+                inner.hit_zones.push(HitZone {
+                    rect: r,
+                    action: HitAction::Event(SettingsEvent::NewSmartPane(preset)),
+                });
+            }
+
+            draw_text(
+                rt,
+                "Active Panes & Portals (Click Edit to rename or set custom formats)",
+                &inner.gfx.fmt_badge,
+                &rect_f(content_l, 154.0, content_r, 174.0),
+                brush,
+                palette.text_secondary,
+            );
+
+            let editable_panes: Vec<_> = inner
+                .cfg
+                .panes
+                .iter()
+                .filter(|p| p.kind != PaneKind::DesktopPin)
+                .take(6)
+                .collect();
+            for (i, pane) in editable_panes.iter().enumerate() {
+                let y = 178.0 + i as f32 * 44.0;
+                let row_r = rect_f(content_l, y, content_r, y + 38.0);
+                brush.SetColor(&card_bg);
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: row_r,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    },
+                    brush,
+                );
+                let (ar, ag, ab) = pane.accent.rgb();
+                brush.SetColor(&rgba(ar, ag, ab, 0.95));
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: row_r.left + 14.0,
+                            y: (row_r.top + row_r.bottom) * 0.5,
+                        },
+                        radiusX: 4.0,
+                        radiusY: 4.0,
+                    },
+                    brush,
+                );
+                let summary = format!("{}  —  {}", pane.title, pane.filter.summary_text());
+                draw_text(
+                    rt,
+                    &summary,
+                    &inner.gfx.fmt_ui,
+                    &rect_f(row_r.left + 26.0, row_r.top, row_r.right - 76.0, row_r.bottom),
+                    brush,
+                    palette.text_primary,
+                );
+                let edit_btn = rect_f(
+                    row_r.right - 68.0,
+                    row_r.top + 6.0,
+                    row_r.right - 8.0,
+                    row_r.bottom - 6.0,
+                );
+                draw_pill_button(
+                    rt,
+                    brush,
+                    &inner.gfx.fmt_badge,
+                    edit_btn,
+                    "Edit",
+                    pane.filter.is_active(),
+                    card_hover,
+                    accent,
+                    palette.border_subtle,
+                    palette.text_primary,
+                );
+                inner.hit_zones.push(HitZone {
+                    rect: row_r,
+                    action: HitAction::Event(SettingsEvent::EditPaneRules(pane.id.clone())),
+                });
+            }
+
+            // Bottom organization actions
+            let act_y = 456.0;
+            let half_w = (content_r - content_l - 10.0) * 0.5;
+            let reorg_r = rect_f(content_l, act_y, content_l + half_w, act_y + 38.0);
+            draw_pill_button(
+                rt,
+                brush,
+                &inner.gfx.fmt_badge,
+                reorg_r,
+                "Re-Organize Desktop Now",
+                true,
+                card_bg,
+                accent,
+                palette.border_subtle,
+                palette.text_primary,
+            );
+            inner.hit_zones.push(HitZone {
+                rect: reorg_r,
+                action: HitAction::Event(SettingsEvent::ReorganizeDesktop),
+            });
+
+            let tidy_r = rect_f(content_l + half_w + 10.0, act_y, content_r, act_y + 38.0);
+            draw_pill_button(
+                rt,
+                brush,
+                &inner.gfx.fmt_badge,
+                tidy_r,
+                "Tidy Grid Layout",
+                false,
+                card_bg,
+                accent,
+                palette.border_subtle,
+                palette.text_primary,
+            );
+            inner.hit_zones.push(HitZone {
+                rect: tidy_r,
+                action: HitAction::Event(SettingsEvent::TidyLayout),
+            });
         }
 
         Tab::System => {

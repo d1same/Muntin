@@ -9,9 +9,9 @@ use crate::desktop::to_wide;
 use crate::error::Result;
 use crate::icon_cache::IconCache;
 use crate::model::{
-    AccentTint, AppearanceSettings, PaneKind, PaneModel, SortOrder, DESKTOP_PIN_HEIGHT,
-    DESKTOP_PIN_WIDTH, HEADER_HEIGHT_DIP, MAX_PANE_HEIGHT, MAX_PANE_WIDTH, MIN_PANE_HEIGHT,
-    MIN_PANE_WIDTH, NEW_ITEMS_PANE_TITLE, RECYCLE_BIN_VIRTUAL_PATH,
+    AccentTint, AppearanceSettings, FormatPreset, PaneKind, PaneModel, SortOrder,
+    DESKTOP_PIN_HEIGHT, DESKTOP_PIN_WIDTH, HEADER_HEIGHT_DIP, MAX_PANE_HEIGHT, MAX_PANE_WIDTH,
+    MIN_PANE_HEIGHT, MIN_PANE_WIDTH, NEW_ITEMS_PANE_TITLE, RECYCLE_BIN_VIRTUAL_PATH,
 };
 use crate::renderer::{
     GraphicsContext, HeaderButton, PaneLayoutMetrics, PaneRenderState, PaneRenderer,
@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
     CS_DBLCLKS, GWLP_USERDATA, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
     HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, MINMAXINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MINMAXINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
     WINDOWPOS, WM_CHAR, WM_CONTEXTMENU, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_EXITSIZEMOVE,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
@@ -71,10 +71,15 @@ const CMD_ADD_FILES: u32 = 2003;
 const CMD_SORT_KIND: u32 = 2004;
 const CMD_SORT_NAME: u32 = 2005;
 const CMD_SORT_MANUAL: u32 = 2006;
+const CMD_SORT_EXT: u32 = 2010;
+const CMD_SORT_DATE: u32 = 2011;
 const CMD_OPEN_PORTAL_DIR: u32 = 2007;
 const CMD_DELETE_PANE: u32 = 2008;
-const CMD_RENAME_CYCLE: u32 = 2009;
+const CMD_EDIT_PANE: u32 = 2009;
+const CMD_TOGGLE_AUTO_COLLECT: u32 = 2012;
 const CMD_ACCENT_BASE: u32 = 2100;
+const CMD_FORMAT_PRESET_BASE: u32 = 2200;
+const CMD_MOVE_TO_PANE_BASE: u32 = 2300;
 
 #[derive(Debug, Clone)]
 pub enum PaneAction {
@@ -88,6 +93,11 @@ pub enum PaneAction {
     EmptyRecycleBin,
     RemoveItem { pane_id: String, path: String },
     RemoveItems { pane_id: String, paths: Vec<String> },
+    MoveItemsToPane {
+        src_pane_id: String,
+        dst_pane_id: String,
+        paths: Vec<String>,
+    },
     FilesDropped { pane_id: String, paths: Vec<String> },
     MovedOrResized {
         pane_id: String,
@@ -100,13 +110,17 @@ pub enum PaneAction {
     ToggleLock { pane_id: String },
     SetAccent { pane_id: String, accent: AccentTint },
     SetSortOrder { pane_id: String, order: SortOrder },
+    ApplyFormatPreset { pane_id: String, preset: FormatPreset },
+    ToggleAutoCollect { pane_id: String },
+    EditPaneRules { pane_id: String },
     RequestAddFiles { pane_id: String },
     OpenPortalFolder { pane_id: String },
-    CyclePresetTitle { pane_id: String },
     DeletePane { pane_id: String },
 }
 
 pub type SnapBoundsFn = Rc<dyn Fn(&str, i32, i32, i32, i32) -> (i32, i32)>;
+/// Shared live snapshot of `(pane_id, title)` for all `VirtualGroup` Panes (used for Move-to-Pane submenus).
+pub type PaneListRef = Rc<RefCell<Vec<(String, String)>>>;
 
 struct AnimState {
     start_h: f32,
@@ -124,6 +138,7 @@ struct PaneWindowInner {
     icon_cache: Rc<RefCell<IconCache>>,
     on_action: Rc<RefCell<Vec<PaneAction>>>,
     snap_fn: SnapBoundsFn,
+    pane_list: PaneListRef,
     hovered_item: Option<usize>,
     selected_paths: HashSet<String>,
     selection_anchor: Option<usize>,
@@ -180,6 +195,7 @@ impl PaneWindow {
         icon_cache: Rc<RefCell<IconCache>>,
         action_queue: Rc<RefCell<Vec<PaneAction>>>,
         snap_fn: SnapBoundsFn,
+        pane_list: PaneListRef,
     ) -> Result<Self> {
         Self::register_class()?;
 
@@ -200,6 +216,7 @@ impl PaneWindow {
             icon_cache,
             on_action: action_queue,
             snap_fn,
+            pane_list,
             hovered_item: None,
             selected_paths: HashSet::new(),
             selection_anchor: None,
@@ -1060,19 +1077,16 @@ unsafe extern "system" fn pane_wnd_proc(
 }
 
 fn filtered_indices(inner: &PaneWindowInner) -> Vec<usize> {
-    if inner.filter_text.is_empty() {
-        (0..inner.model.items.len()).collect()
-    } else {
-        let q = inner.filter_text.to_ascii_lowercase();
-        inner
-            .model
-            .items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.display_name.to_ascii_lowercase().contains(&q))
-            .map(|(i, _)| i)
-            .collect()
-    }
+    let q = inner.filter_text.to_ascii_lowercase();
+    inner
+        .model
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| inner.model.filter.matches_item(item))
+        .filter(|(_, item)| q.is_empty() || item.display_name.to_ascii_lowercase().contains(&q))
+        .map(|(i, _)| i)
+        .collect()
 }
 
 unsafe fn hit_test_filtered_path(
@@ -1122,7 +1136,25 @@ unsafe fn show_multi_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) 
     };
     let menu = OwnedHmenu(hmenu);
 
+    let move_targets: Vec<(String, String)> = inner
+        .pane_list
+        .borrow()
+        .iter()
+        .filter(|(id, _)| id != &inner.model.id)
+        .take(32)
+        .cloned()
+        .collect();
+
     append_item(menu.0, CMD_OPEN_ITEM, &format!("Open {count} Selected Items"));
+    if !move_targets.is_empty() {
+        if let Ok(sub) = CreatePopupMenu() {
+            for (i, (_, title)) in move_targets.iter().enumerate() {
+                append_item(sub, CMD_MOVE_TO_PANE_BASE + i as u32, title);
+            }
+            let lbl = to_wide(&format!("Move {count} Items to Pane"));
+            let _ = AppendMenuW(menu.0, MF_POPUP, sub.0 as usize, PCWSTR(lbl.as_ptr()));
+        }
+    }
     if !real_paths.is_empty() {
         append_item(
             menu.0,
@@ -1182,6 +1214,18 @@ unsafe fn show_multi_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) 
             inner.selection_anchor = None;
             let _ = InvalidateRect(hwnd, None, false);
         }
+        c if c >= CMD_MOVE_TO_PANE_BASE
+            && ((c - CMD_MOVE_TO_PANE_BASE) as usize) < move_targets.len() =>
+        {
+            let dst_id = move_targets[(c - CMD_MOVE_TO_PANE_BASE) as usize].0.clone();
+            inner.on_action.borrow_mut().push(PaneAction::MoveItemsToPane {
+                src_pane_id: inner.model.id.clone(),
+                dst_pane_id: dst_id,
+                paths,
+            });
+            inner.selected_paths.clear();
+            let _ = InvalidateRect(hwnd, None, false);
+        }
         _ => {}
     }
 }
@@ -1219,11 +1263,29 @@ unsafe fn show_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner, path: 
         CMD_PIN_ITEM,
         if is_pinned { "Unpin from Top" } else { "Pin to Top" },
     );
+    let move_targets: Vec<(String, String)> = inner
+        .pane_list
+        .borrow()
+        .iter()
+        .filter(|(id, _)| id != &inner.model.id)
+        .take(32)
+        .cloned()
+        .collect();
+
     append_item(
         menu.0,
         CMD_PLACE_ON_DESKTOP,
         "Place on Desktop (Outside Panes)",
     );
+    if !move_targets.is_empty() {
+        if let Ok(sub) = CreatePopupMenu() {
+            for (i, (_, title)) in move_targets.iter().enumerate() {
+                append_item(sub, CMD_MOVE_TO_PANE_BASE + i as u32, title);
+            }
+            let lbl = to_wide("Move to Pane");
+            let _ = AppendMenuW(menu.0, MF_POPUP, sub.0 as usize, PCWSTR(lbl.as_ptr()));
+        }
+    }
     if !is_recycle_bin {
         let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
         append_item(menu.0, CMD_RECYCLE_ITEM, "Move to Recycle Bin");
@@ -1286,6 +1348,16 @@ unsafe fn show_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner, path: 
             pane_id: inner.model.id.clone(),
             path: path.to_string(),
         }),
+        c if c >= CMD_MOVE_TO_PANE_BASE
+            && ((c - CMD_MOVE_TO_PANE_BASE) as usize) < move_targets.len() =>
+        {
+            let dst_id = move_targets[(c - CMD_MOVE_TO_PANE_BASE) as usize].0.clone();
+            inner.on_action.borrow_mut().push(PaneAction::MoveItemsToPane {
+                src_pane_id: inner.model.id.clone(),
+                dst_pane_id: dst_id,
+                paths: vec![path.to_string()],
+            });
+        }
         _ => {}
     }
 }
@@ -1379,6 +1451,40 @@ unsafe fn show_header_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) {
     };
     let menu = OwnedHmenu(hmenu);
 
+    append_item(menu.0, CMD_EDIT_PANE, "Rename & Edit Format Rules...");
+    if let Ok(sub) = CreatePopupMenu() {
+        for (i, preset) in FormatPreset::ALL.iter().enumerate() {
+            let p_filter = preset.to_filter(false);
+            let is_match = if *preset == FormatPreset::All {
+                !inner.model.filter.is_active()
+            } else {
+                inner.model.filter.extensions == p_filter.extensions
+                    && inner.model.filter.include_folders == p_filter.include_folders
+                    && inner.model.filter.include_files == p_filter.include_files
+                    && inner.model.filter.name_contains.is_empty()
+            };
+            append_checked(
+                sub,
+                CMD_FORMAT_PRESET_BASE + i as u32,
+                preset.display_name(),
+                is_match,
+            );
+        }
+        let _ = AppendMenuW(sub, MF_SEPARATOR, 0, PCWSTR::null());
+        append_item(sub, CMD_EDIT_PANE, "Custom Formats & Keyword...");
+        let lbl = to_wide("Format Filter");
+        let _ = AppendMenuW(menu.0, MF_POPUP, sub.0 as usize, PCWSTR(lbl.as_ptr()));
+    }
+    if inner.model.kind == PaneKind::VirtualGroup && inner.model.filter.is_active() {
+        append_checked(
+            menu.0,
+            CMD_TOGGLE_AUTO_COLLECT,
+            "Auto-Collect Matching Desktop Items",
+            inner.model.filter.auto_collect_desktop,
+        );
+    }
+    let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
+
     append_item(
         menu.0,
         CMD_TOGGLE_ROLLUP,
@@ -1390,10 +1496,9 @@ unsafe fn show_header_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) {
     );
     append_checked(menu.0, CMD_TOGGLE_LOCK, "Lock Position & Size", inner.model.locked);
     append_item(menu.0, CMD_ADD_FILES, "Add File to Pane...");
-    if inner.model.kind == crate::model::PaneKind::FolderPortal {
+    if inner.model.kind == PaneKind::FolderPortal {
         append_item(menu.0, CMD_OPEN_PORTAL_DIR, "Open Portal Folder in Explorer");
     }
-    append_item(menu.0, CMD_RENAME_CYCLE, "Cycle Pane Label");
     let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
 
     append_checked(
@@ -1407,6 +1512,18 @@ unsafe fn show_header_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) {
         CMD_SORT_NAME,
         "Sort: Name (A-Z)",
         inner.model.sort_order == SortOrder::NameAsc,
+    );
+    append_checked(
+        menu.0,
+        CMD_SORT_EXT,
+        "Sort: File Format (.ext)",
+        inner.model.sort_order == SortOrder::ByExtension,
+    );
+    append_checked(
+        menu.0,
+        CMD_SORT_DATE,
+        "Sort: Newest Modified",
+        inner.model.sort_order == SortOrder::DateModifiedDesc,
     );
     append_checked(
         menu.0,
@@ -1442,6 +1559,15 @@ unsafe fn show_header_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) {
     .0 as u32;
 
     match cmd {
+        CMD_EDIT_PANE => inner.on_action.borrow_mut().push(PaneAction::EditPaneRules {
+            pane_id: inner.model.id.clone(),
+        }),
+        CMD_TOGGLE_AUTO_COLLECT => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::ToggleAutoCollect {
+                pane_id: inner.model.id.clone(),
+            }),
         CMD_TOGGLE_ROLLUP => inner.on_action.borrow_mut().push(PaneAction::ToggleRollUp {
             pane_id: inner.model.id.clone(),
         }),
@@ -1460,12 +1586,6 @@ unsafe fn show_header_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) {
             .push(PaneAction::OpenPortalFolder {
                 pane_id: inner.model.id.clone(),
             }),
-        CMD_RENAME_CYCLE => inner
-            .on_action
-            .borrow_mut()
-            .push(PaneAction::CyclePresetTitle {
-                pane_id: inner.model.id.clone(),
-            }),
         CMD_SORT_KIND => inner.on_action.borrow_mut().push(PaneAction::SetSortOrder {
             pane_id: inner.model.id.clone(),
             order: SortOrder::KindThenName,
@@ -1474,6 +1594,14 @@ unsafe fn show_header_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) {
             pane_id: inner.model.id.clone(),
             order: SortOrder::NameAsc,
         }),
+        CMD_SORT_EXT => inner.on_action.borrow_mut().push(PaneAction::SetSortOrder {
+            pane_id: inner.model.id.clone(),
+            order: SortOrder::ByExtension,
+        }),
+        CMD_SORT_DATE => inner.on_action.borrow_mut().push(PaneAction::SetSortOrder {
+            pane_id: inner.model.id.clone(),
+            order: SortOrder::DateModifiedDesc,
+        }),
         CMD_SORT_MANUAL => inner.on_action.borrow_mut().push(PaneAction::SetSortOrder {
             pane_id: inner.model.id.clone(),
             order: SortOrder::Manual,
@@ -1481,6 +1609,18 @@ unsafe fn show_header_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) {
         CMD_DELETE_PANE => inner.on_action.borrow_mut().push(PaneAction::DeletePane {
             pane_id: inner.model.id.clone(),
         }),
+        c if c >= CMD_FORMAT_PRESET_BASE
+            && c < CMD_FORMAT_PRESET_BASE + FormatPreset::ALL.len() as u32 =>
+        {
+            let preset = FormatPreset::ALL[(c - CMD_FORMAT_PRESET_BASE) as usize];
+            inner
+                .on_action
+                .borrow_mut()
+                .push(PaneAction::ApplyFormatPreset {
+                    pane_id: inner.model.id.clone(),
+                    preset,
+                });
+        }
         c if c >= CMD_ACCENT_BASE && c < CMD_ACCENT_BASE + AccentTint::ALL.len() as u32 => {
             let accent = AccentTint::ALL[(c - CMD_ACCENT_BASE) as usize];
             inner.on_action.borrow_mut().push(PaneAction::SetAccent {

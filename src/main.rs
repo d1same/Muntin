@@ -7,6 +7,7 @@ mod error;
 mod icon_cache;
 mod installer;
 mod model;
+mod pane_editor;
 mod pane_window;
 mod renderer;
 mod rules;
