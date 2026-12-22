@@ -40,6 +40,8 @@ pub enum SettingsEvent {
     ToggleSnapToGrid,
     ToggleRollUpOnHover,
     ToggleItemCounts,
+    ToggleChameleon,
+    TogglePageBar,
     ToggleHideNativeIcons,
     ToggleDoubleClickHide,
     ToggleRouteNewToInbox,
@@ -51,6 +53,8 @@ pub enum SettingsEvent {
     ReorganizeDesktop,
     TidyLayout,
     SaveSnapshot,
+    ExportBackup,
+    ImportBackup,
     CheckUpdates,
     OpenUpdateRelease,
 }
@@ -640,6 +644,11 @@ unsafe fn render_settings(inner: &mut SettingsInner) {
             // Behavior switches
             let toggles = [
                 (
+                    "Chameleon Mode (Fade Panes When Not Hovered)",
+                    inner.cfg.appearance.chameleon_idle_fade,
+                    SettingsEvent::ToggleChameleon,
+                ),
+                (
                     "Smooth 80fps Roll-Up Animations",
                     inner.cfg.appearance.smooth_animations,
                     SettingsEvent::ToggleAnimations,
@@ -661,8 +670,8 @@ unsafe fn render_settings(inner: &mut SettingsInner) {
                 ),
             ];
             for (i, (label, on, ev)) in toggles.into_iter().enumerate() {
-                let y = 316.0 + i as f32 * 44.0;
-                let r = rect_f(content_l, y, content_r, y + 38.0);
+                let y = 308.0 + i as f32 * 40.0;
+                let r = rect_f(content_l, y, content_r, y + 34.0);
                 draw_toggle_row(
                     rt,
                     brush,
@@ -709,11 +718,16 @@ unsafe fn render_settings(inner: &mut SettingsInner) {
                     inner.cfg.behavior.double_click_desktop_quick_hide,
                     SettingsEvent::ToggleDoubleClickHide,
                 ),
+                (
+                    "Show Floating Desktop Page Switcher Bar",
+                    inner.cfg.appearance.show_page_bar,
+                    SettingsEvent::TogglePageBar,
+                ),
             ];
 
             for (i, (label, on, ev)) in toggles.into_iter().enumerate() {
-                let y = 56.0 + i as f32 * 46.0;
-                let r = rect_f(content_l, y, content_r, y + 40.0);
+                let y = 50.0 + i as f32 * 40.0;
+                let r = rect_f(content_l, y, content_r, y + 35.0);
                 draw_toggle_row(
                     rt,
                     brush,
@@ -734,8 +748,8 @@ unsafe fn render_settings(inner: &mut SettingsInner) {
             }
 
             // Native Windows Startup action row (zero registry hacks — Store & Defender clean)
-            let startup_y = 56.0 + 3.0 * 46.0;
-            let startup_r = rect_f(content_l, startup_y, content_r, startup_y + 40.0);
+            let startup_y = 50.0 + 4.0 * 40.0;
+            let startup_r = rect_f(content_l, startup_y, content_r, startup_y + 36.0);
             brush.SetColor(&card_bg);
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
@@ -1118,7 +1132,7 @@ unsafe fn render_settings(inner: &mut SettingsInner) {
             // Live Performance & Zero-Leak Diagnostics card
             let diag = collect_diagnostics();
             let ram_mb = diag.working_set_kb as f64 / 1024.0;
-            let perf_card = rect_f(content_l, 204.0, content_r, 412.0);
+            let perf_card = rect_f(content_l, 200.0, content_r, 404.0);
             brush.SetColor(&card_bg);
             rt.FillRoundedRectangle(
                 &D2D1_ROUNDED_RECT {
@@ -1142,7 +1156,7 @@ unsafe fn render_settings(inner: &mut SettingsInner) {
                 "Explorer DLL Injection: None (100% Store-Safe Win32)".to_string(),
             ];
             for (i, line) in lines.iter().enumerate() {
-                let y = perf_card.top + 14.0 + i as f32 * 26.0;
+                let y = perf_card.top + 12.0 + i as f32 * 26.0;
                 draw_text(
                     rt,
                     line,
@@ -1160,6 +1174,52 @@ unsafe fn render_settings(inner: &mut SettingsInner) {
                     },
                 );
             }
+
+            // 1-Click Portable Layout Backup (.json)
+            draw_text(
+                rt,
+                "Layout Backup & Restore",
+                &inner.gfx.fmt_ui,
+                &rect_f(content_l, 416.0, content_r, 438.0),
+                brush,
+                palette.text_secondary,
+            );
+            let half_w = (content_r - content_l - 10.0) * 0.5;
+            let exp_r = rect_f(content_l, 444.0, content_l + half_w, 482.0);
+            draw_pill_button(
+                rt,
+                brush,
+                &inner.gfx.fmt_badge,
+                exp_r,
+                "Export Layout Backup (.json)",
+                true,
+                card_bg,
+                accent,
+                palette.border_subtle,
+                palette.text_primary,
+            );
+            inner.hit_zones.push(HitZone {
+                rect: exp_r,
+                action: HitAction::Event(SettingsEvent::ExportBackup),
+            });
+
+            let imp_r = rect_f(content_l + half_w + 10.0, 444.0, content_r, 482.0);
+            draw_pill_button(
+                rt,
+                brush,
+                &inner.gfx.fmt_badge,
+                imp_r,
+                "Import Layout Backup (.json)",
+                false,
+                card_bg,
+                accent,
+                palette.border_subtle,
+                palette.text_primary,
+            );
+            inner.hit_zones.push(HitZone {
+                rect: imp_r,
+                action: HitAction::Event(SettingsEvent::ImportBackup),
+            });
         }
     }
 

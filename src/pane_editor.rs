@@ -69,8 +69,8 @@ pub fn show_pane_editor_dialog(owner: HWND, pane: &PaneModel) -> Option<PaneEdit
     let y = wy + (wh - DLG_H) / 2;
 
     let cls = to_wide(EDITOR_CLASS);
-    let cap = to_wide(&format!("Edit Pane & Format Rules — {}", pane.title));
-    let is_virtual = pane.kind == PaneKind::VirtualGroup;
+    let cap = to_wide(&format!("Edit Pane & Format Rules — {}", pane.active_title()));
+    let is_virtual = pane.active_kind() == PaneKind::VirtualGroup;
 
     let state = Box::new(EditorState {
         hwnd_title: HWND::default(),
@@ -302,12 +302,13 @@ unsafe fn build_controls(
     let pad = 18;
     let full_w = DLG_W - pad * 2 - 16;
 
-    make_label(parent, hinst, font, "Pane Title:", (pad, 14, full_w, 18));
+    let active_filter = pane.active_filter();
+    make_label(parent, hinst, font, "Pane / Tab Title:", (pad, 14, full_w, 18));
     st.hwnd_title = make_edit(
         parent,
         hinst,
         font,
-        &pane.title,
+        pane.active_title(),
         ID_EDIT_TITLE,
         (pad, 34, full_w, 26),
     );
@@ -323,7 +324,7 @@ unsafe fn build_controls(
         parent,
         hinst,
         font,
-        &pane.filter.format_extensions_csv(),
+        &active_filter.format_extensions_csv(),
         ID_EDIT_EXTS,
         (pad, 90, full_w, 26),
     );
@@ -362,7 +363,7 @@ unsafe fn build_controls(
         parent,
         hinst,
         font,
-        &pane.filter.name_contains,
+        &active_filter.name_contains,
         ID_EDIT_KEYWORD,
         (pad, 178, full_w, 26),
     );
@@ -379,7 +380,7 @@ unsafe fn build_controls(
     let _ = SendMessageW(
         st.hwnd_chk_files,
         BM_SETCHECK,
-        WPARAM(if pane.filter.include_files { BST_CHECKED } else { BST_UNCHECKED }),
+        WPARAM(if active_filter.include_files { BST_CHECKED } else { BST_UNCHECKED }),
         LPARAM(0),
     );
 
@@ -395,7 +396,7 @@ unsafe fn build_controls(
     let _ = SendMessageW(
         st.hwnd_chk_folders,
         BM_SETCHECK,
-        WPARAM(if pane.filter.include_folders { BST_CHECKED } else { BST_UNCHECKED }),
+        WPARAM(if active_filter.include_folders { BST_CHECKED } else { BST_UNCHECKED }),
         LPARAM(0),
     );
 
@@ -412,7 +413,7 @@ unsafe fn build_controls(
         let _ = SendMessageW(
             chk_auto,
             BM_SETCHECK,
-            WPARAM(if pane.filter.auto_collect_desktop { BST_CHECKED } else { BST_UNCHECKED }),
+            WPARAM(if active_filter.auto_collect_desktop { BST_CHECKED } else { BST_UNCHECKED }),
             LPARAM(0),
         );
         st.hwnd_chk_auto = Some(chk_auto);
@@ -553,5 +554,160 @@ unsafe extern "system" fn editor_wnd_proc(
         }
 
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// Compact native modal prompt for renaming a single file/folder (`F2` or right-click -> Rename).
+pub fn show_rename_item_dialog(owner: HWND, current_filename: &str) -> Option<String> {
+    register_rename_class();
+    let (wx, wy, ww, wh) = primary_work_area();
+    let rw = 390;
+    let rh = 152;
+    let x = wx + (ww - rw) / 2;
+    let y = wy + (wh - rh) / 2;
+
+    struct RenameState {
+        hwnd_edit: HWND,
+        done: bool,
+        result: Option<String>,
+    }
+
+    unsafe extern "system" fn rename_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RenameState;
+        if ptr.is_null() {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        let st = &mut *ptr;
+        match msg {
+            WM_COMMAND => {
+                match wparam.0 & 0xFFFF {
+                    ID_BTN_SAVE => {
+                        let txt = read_control_text(st.hwnd_edit).trim().to_string();
+                        if !txt.is_empty() {
+                            st.result = Some(txt);
+                        }
+                        st.done = true;
+                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    ID_BTN_CANCEL => {
+                        st.done = true;
+                        let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    _ => {}
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                st.done = true;
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    fn register_rename_class() {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            let cls = to_wide("MuntinRenameItemDlg");
+            unsafe {
+                let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(rename_wnd_proc),
+                    hInstance: hinst,
+                    hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+                    hbrBackground: windows::Win32::Graphics::Gdi::HBRUSH(
+                        GetStockObject(WHITE_BRUSH).0,
+                    ),
+                    lpszClassName: PCWSTR(cls.as_ptr()),
+                    ..Default::default()
+                };
+                let _ = RegisterClassExW(&wc);
+            }
+        });
+    }
+
+    let state_ptr = Box::into_raw(Box::new(RenameState {
+        hwnd_edit: HWND::default(),
+        done: false,
+        result: None,
+    }));
+    let font = unsafe { create_ui_font() };
+    let cls = to_wide("MuntinRenameItemDlg");
+    let cap = to_wide("Rename File or Folder");
+
+    let hwnd = unsafe {
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap_or_default().into();
+        let Ok(h) = CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            PCWSTR(cls.as_ptr()),
+            PCWSTR(cap.as_ptr()),
+            WS_POPUPWINDOW | WS_CAPTION | WS_SYSMENU,
+            x,
+            y,
+            rw,
+            rh,
+            owner,
+            HMENU::default(),
+            hinst,
+            None,
+        ) else {
+            drop(Box::from_raw(state_ptr));
+            if !font.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
+            return None;
+        };
+        SetWindowLongPtrW(h, GWLP_USERDATA, state_ptr as isize);
+        let corner = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corner as *const _ as *const _,
+            std::mem::size_of_val(&corner) as u32,
+        );
+        make_label(h, hinst, font, "New filename:", (16, 12, rw - 48, 18));
+        (*state_ptr).hwnd_edit =
+            make_edit(h, hinst, font, current_filename, ID_EDIT_TITLE, (16, 34, rw - 48, 26));
+        let _ = make_button(
+            h,
+            hinst,
+            font,
+            "Rename",
+            ID_BTN_SAVE,
+            BS_DEFPUSHBUTTON as u32,
+            (rw - 210, 72, 92, 28),
+        );
+        let _ = make_button(
+            h,
+            hinst,
+            font,
+            "Cancel",
+            ID_BTN_CANCEL,
+            BS_PUSHBUTTON as u32,
+            (rw - 110, 72, 78, 28),
+        );
+        let _ = ShowWindow(h, SW_SHOW);
+        let _ = SetForegroundWindow(h);
+        h
+    };
+
+    let mut msg = MSG::default();
+    unsafe {
+        while !(*state_ptr).done && GetMessageW(&mut msg, HWND::default(), 0, 0).into() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let _ = DestroyWindow(hwnd);
+        if !font.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        }
+        Box::from_raw(state_ptr).result
     }
 }

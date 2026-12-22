@@ -10,7 +10,7 @@
   <Identity
     Name="Disame.Muntin"
     Publisher="CN=CC350014-1964-4C3C-BCF7-6D4262F0EC93"
-    Version="1.0.5.0"
+    Version="1.1.0.0"
     ProcessorArchitecture="x64" />
 
   <Properties>

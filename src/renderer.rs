@@ -4,7 +4,9 @@
 
 use crate::error::Result;
 use crate::icon_cache::{extract_shell_icon_bgra, IconBitmapData, IconCache, ICON_PIXEL_SIZE};
-use crate::model::{AppearanceSettings, PaneKind, PaneModel, HEADER_HEIGHT_DIP};
+use crate::model::{
+    AppearanceSettings, PaneKind, PaneModel, HEADER_HEIGHT_DIP, TAB_STRIP_HEIGHT_DIP,
+};
 use crate::theme::{resolve_palette, rgba, ThemePalette};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -267,6 +269,9 @@ pub struct PaneLayoutMetrics {
     pub cell_w: f32,
     pub cell_h: f32,
     pub icon_sz: f32,
+    pub header_h: f32,
+    pub tab_strip_top: f32,
+    pub tab_strip_h: f32,
     pub grid_left: f32,
     pub grid_top: f32,
     pub content_height: f32,
@@ -282,6 +287,8 @@ impl PaneLayoutMetrics {
         height: f32,
         item_count: usize,
         appearance: &AppearanceSettings,
+        has_tabs: bool,
+        show_header: bool,
     ) -> Self {
         let cell_w = appearance.icon_size.cell_width_dip();
         let cell_h = appearance.icon_size.cell_height_dip();
@@ -291,7 +298,10 @@ impl PaneLayoutMetrics {
         let cols = ((usable_w / cell_w).floor() as usize).max(1);
         let total_grid_w = cols as f32 * cell_w;
         let grid_left = ((width - 6.0 - total_grid_w) * 0.5).max(pad_x);
-        let grid_top = HEADER_HEIGHT_DIP + 8.0;
+        let header_h = if show_header { HEADER_HEIGHT_DIP } else { 0.0 };
+        let tab_strip_top = header_h;
+        let tab_strip_h = if has_tabs { TAB_STRIP_HEIGHT_DIP } else { 0.0 };
+        let grid_top = header_h + tab_strip_h + 8.0;
 
         let rows = if item_count == 0 {
             0
@@ -312,6 +322,9 @@ impl PaneLayoutMetrics {
             cell_w,
             cell_h,
             icon_sz,
+            header_h,
+            tab_strip_top,
+            tab_strip_h,
             grid_left,
             grid_top,
             content_height,
@@ -320,6 +333,31 @@ impl PaneLayoutMetrics {
             btn_add,
             btn_menu,
         }
+    }
+
+    pub fn tab_rect(&self, tab_idx: usize, tab_count: usize, width: f32) -> D2D_RECT_F {
+        let n = tab_count.max(1) as f32;
+        let pad = 10.0f32;
+        let gap = 5.0f32;
+        let usable = (width - pad * 2.0 - gap * (n - 1.0)).max(24.0);
+        let tw = (usable / n).min(120.0);
+        let left = pad + tab_idx as f32 * (tw + gap);
+        rect_f(
+            left,
+            self.tab_strip_top + 3.0,
+            left + tw,
+            self.tab_strip_top + self.tab_strip_h - 3.0,
+        )
+    }
+
+    pub fn hit_test_tab(&self, x: f32, y: f32, tab_count: usize, width: f32) -> Option<usize> {
+        if self.tab_strip_h <= 0.0 || tab_count <= 1 {
+            return None;
+        }
+        if y < self.tab_strip_top || y > self.tab_strip_top + self.tab_strip_h {
+            return None;
+        }
+        (0..tab_count).find(|&i| point_in_rect(x, y, self.tab_rect(i, tab_count, width)))
     }
 
     pub fn item_rect(&self, visible_idx: usize, scroll_y: f32) -> D2D_RECT_F {
@@ -331,6 +369,9 @@ impl PaneLayoutMetrics {
     }
 
     pub fn hit_test_header_button(&self, x: f32, y: f32) -> HeaderButton {
+        if self.header_h <= 0.0 {
+            return HeaderButton::None;
+        }
         if point_in_rect(x, y, self.btn_menu) {
             HeaderButton::Menu
         } else if point_in_rect(x, y, self.btn_add) {
@@ -368,7 +409,9 @@ pub struct PaneRenderState<'a> {
     pub marquee_rect: Option<D2D_RECT_F>,
     pub hovered_header_btn: HeaderButton,
     pub header_hovered: bool,
+    pub pane_hovered: bool,
     pub drag_over: bool,
+    pub dragging_item_count: usize,
     pub scroll_y: f32,
     pub filter_text: &'a str,
     pub visually_rolled: bool,
@@ -501,36 +544,63 @@ impl PaneRenderer {
     ) -> Result<()> {
         self.ensure_target(gfx, hwnd)?;
 
-        // Apply per-Pane format/folder/keyword filter + inline type-to-filter BEFORE COM icon extraction
+        // Apply active-tab format/folder/keyword filter + inline type-to-filter BEFORE COM icon extraction
+        let active_items = state.pane.active_items();
+        let active_filter = state.pane.active_filter();
         let q_lower = state.filter_text.to_ascii_lowercase();
-        let filtered: Vec<crate::model::PaneItem> = state
-            .pane
-            .items
+        let filtered: Vec<crate::model::PaneItem> = active_items
             .iter()
-            .filter(|item| state.pane.filter.matches_item(item))
+            .filter(|item| active_filter.matches_item(item))
             .filter(|item| {
                 q_lower.is_empty() || item.display_name.to_ascii_lowercase().contains(&q_lower)
             })
             .cloned()
             .collect();
 
-        // Prune stale Direct2D bitmaps so VRAM/RAM stays minimal when items are removed.
+        // Prune stale Direct2D bitmaps across all tabs so VRAM/RAM stays minimal when items are removed.
         let active_keys: HashSet<String> = state
             .pane
-            .items
-            .iter()
+            .all_items()
             .map(|i| i.path.to_ascii_lowercase())
             .collect();
         self.bitmaps.retain(|k, _| active_keys.contains(k));
 
+        // Chameleon idle fade + per-Pane custom opacity override
+        let base_opacity = state
+            .pane
+            .custom_opacity
+            .unwrap_or(state.appearance.opacity);
+        let effective_opacity = if state.appearance.chameleon_idle_fade
+            && !state.pane_hovered
+            && !state.peek_active
+            && !state.drag_over
+            && state.dragging_item_count == 0
+        {
+            base_opacity.min(0.22)
+        } else {
+            base_opacity
+        };
+        let show_header = !state.pane.auto_hide_titlebar
+            || state.pane_hovered
+            || state.peek_active
+            || state.pane.rolled_up
+            || state.dragging_item_count > 0;
+
         let palette = resolve_palette(
             state.appearance.theme,
-            state.appearance.opacity,
+            effective_opacity,
             state.pane.accent,
         );
         let w = self.width as f32;
         let h = self.height as f32;
-        let metrics = PaneLayoutMetrics::compute(w, h, filtered.len(), state.appearance);
+        let metrics = PaneLayoutMetrics::compute(
+            w,
+            h,
+            filtered.len(),
+            state.appearance,
+            state.pane.has_tabs(),
+            show_header,
+        );
 
         // Preload visible icons into Direct2D bitmaps before BeginDraw.
         // Never hold `icon_cache.borrow_mut()` across COM shell extraction (STA COM can re-enter WM_PAINT).
@@ -705,195 +775,246 @@ impl PaneRenderer {
 
             rt.Clear(Some(&palette.surface_bg));
 
-            // Header translucent band
-            let header_rect = rect_f(0.0, 0.0, w, HEADER_HEIGHT_DIP.min(h));
-            brush.SetColor(&palette.header_bg);
-            rt.FillRectangle(&header_rect, brush);
+            let (ar, ag, ab) = state.pane.accent.rgb();
 
-            // Hairline divider beneath header when expanded
-            if h > HEADER_HEIGHT_DIP + 6.0 {
-                brush.SetColor(&palette.border_subtle);
-                rt.DrawLine(
-                    D2D_POINT_2F {
-                        x: 10.0,
-                        y: HEADER_HEIGHT_DIP,
-                    },
-                    D2D_POINT_2F {
-                        x: (w - 10.0).max(10.0),
-                        y: HEADER_HEIGHT_DIP,
+            if show_header {
+                // Header translucent band
+                let header_rect = rect_f(0.0, 0.0, w, HEADER_HEIGHT_DIP.min(h));
+                brush.SetColor(&palette.header_bg);
+                rt.FillRectangle(&header_rect, brush);
+
+                // Hairline divider beneath header when expanded
+                if h > HEADER_HEIGHT_DIP + 6.0 {
+                    brush.SetColor(&palette.border_subtle);
+                    rt.DrawLine(
+                        D2D_POINT_2F {
+                            x: 10.0,
+                            y: HEADER_HEIGHT_DIP,
+                        },
+                        D2D_POINT_2F {
+                            x: (w - 10.0).max(10.0),
+                            y: HEADER_HEIGHT_DIP,
+                        },
+                        brush,
+                        1.0,
+                        None,
+                    );
+                }
+
+                // Subtle architectural accent dot on the left of the title
+                let dot_color = rgba(ar, ag, ab, 0.95);
+                brush.SetColor(&dot_color);
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: 16.0,
+                            y: HEADER_HEIGHT_DIP * 0.5,
+                        },
+                        radiusX: 4.0,
+                        radiusY: 4.0,
                     },
                     brush,
-                    1.0,
-                    None,
                 );
-            }
 
-            // Subtle architectural accent dot on the left of the title
-            let (ar, ag, ab) = state.pane.accent.rgb();
-            let dot_color = rgba(ar, ag, ab, 0.95);
-            brush.SetColor(&dot_color);
-            rt.FillEllipse(
-                &D2D1_ELLIPSE {
-                    point: D2D_POINT_2F {
-                        x: 16.0,
-                        y: HEADER_HEIGHT_DIP * 0.5,
-                    },
-                    radiusX: 4.0,
-                    radiusY: 4.0,
-                },
-                brush,
-            );
+                // Title text (active tab title, plus Portal/Lock/Drag indicators)
+                let mut title_str = if state.dragging_item_count > 0 {
+                    format!("Drop {} item(s) onto a Pane or Desktop", state.dragging_item_count)
+                } else {
+                    let mut s = state.pane.active_title().to_string();
+                    if state.pane.active_kind() == PaneKind::FolderPortal {
+                        s.push_str("  •  Portal");
+                    }
+                    if state.pane.locked {
+                        s.push_str("  [Locked]");
+                    }
+                    s
+                };
+                if title_str.len() > 64 {
+                    title_str.truncate(64);
+                }
+                let filter_badge = active_filter.badge_label();
+                let sel_count = state.selected_paths.len();
+                let count_pill_w = if state.appearance.show_item_counts && w > 190.0 {
+                    if sel_count > 1 { 46.0 } else { 28.0 }
+                } else {
+                    0.0
+                };
+                let filter_pill_w = if filter_badge.is_some() && w > 240.0 {
+                    58.0
+                } else {
+                    0.0
+                };
+                let pills_total_w =
+                    count_pill_w + if filter_pill_w > 0.0 { filter_pill_w + 6.0 } else { 0.0 };
+                let title_right = (w - 92.0 - pills_total_w).max(48.0);
+                let title_rect = rect_f(28.0, 0.0, title_right, HEADER_HEIGHT_DIP);
+                draw_text(
+                    rt,
+                    &title_str,
+                    &gfx.fmt_title,
+                    &title_rect,
+                    brush,
+                    palette.text_primary,
+                );
 
-            // Title text (plus subtle folder-portal indicator dot ring or lock symbol)
-            let mut title_str = state.pane.title.clone();
-            if state.pane.kind == PaneKind::FolderPortal {
-                title_str.push_str("  •  Portal");
-            }
-            if state.pane.locked {
-                title_str.push_str("  [Locked]");
-            }
-            // Optional format filter badge pill (e.g. `.PDF`, `IMAGES`, `FOLDERS`, `CODE`)
-            let filter_badge = state.pane.filter.badge_label();
-            let sel_count = state.selected_paths.len();
-            let count_pill_w = if state.appearance.show_item_counts && w > 190.0 {
-                if sel_count > 1 { 46.0 } else { 28.0 }
-            } else {
-                0.0
-            };
-            let filter_pill_w = if filter_badge.is_some() && w > 240.0 {
-                58.0
-            } else {
-                0.0
-            };
-            let pills_total_w = count_pill_w + if filter_pill_w > 0.0 { filter_pill_w + 6.0 } else { 0.0 };
-            let title_right = (w - 92.0 - pills_total_w).max(48.0);
-            let title_rect = rect_f(28.0, 0.0, title_right, HEADER_HEIGHT_DIP);
-            draw_text(
-                rt,
-                &title_str,
-                &gfx.fmt_title,
-                &title_rect,
-                brush,
-                palette.text_primary,
-            );
+                // Format filter pill (left of item count pill)
+                if let Some(ref badge) = filter_badge {
+                    if filter_pill_w > 0.0 {
+                        let right_edge =
+                            w - 88.0 - if count_pill_w > 0.0 { count_pill_w + 6.0 } else { 0.0 };
+                        let badge_rect = rect_f(
+                            right_edge - filter_pill_w,
+                            9.0,
+                            right_edge,
+                            HEADER_HEIGHT_DIP - 9.0,
+                        );
+                        brush.SetColor(&rgba(ar, ag, ab, 0.24));
+                        rt.FillRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: badge_rect,
+                                radiusX: 9.0,
+                                radiusY: 9.0,
+                            },
+                            brush,
+                        );
+                        brush.SetColor(&rgba(ar, ag, ab, 0.55));
+                        rt.DrawRoundedRectangle(
+                            &D2D1_ROUNDED_RECT {
+                                rect: badge_rect,
+                                radiusX: 9.0,
+                                radiusY: 9.0,
+                            },
+                            brush,
+                            0.9,
+                            None,
+                        );
+                        draw_text(
+                            rt,
+                            badge,
+                            &gfx.fmt_badge,
+                            &badge_rect,
+                            brush,
+                            palette.text_primary,
+                        );
+                    }
+                }
 
-            // Format filter pill (left of item count pill)
-            if let Some(ref badge) = filter_badge {
-                if filter_pill_w > 0.0 {
-                    let right_edge = w - 88.0 - if count_pill_w > 0.0 { count_pill_w + 6.0 } else { 0.0 };
-                    let badge_rect = rect_f(
-                        right_edge - filter_pill_w,
-                        9.0,
-                        right_edge,
-                        HEADER_HEIGHT_DIP - 9.0,
-                    );
-                    brush.SetColor(&rgba(ar, ag, ab, 0.24));
+                // Item count (or active multi-selection count) pill
+                if count_pill_w > 0.0 {
+                    let count_text = if sel_count > 1 {
+                        format!("{sel_count} sel")
+                    } else {
+                        format!("{}", filtered.len())
+                    };
+                    let pill_rect =
+                        rect_f(w - 88.0 - count_pill_w, 9.0, w - 88.0, HEADER_HEIGHT_DIP - 9.0);
+                    brush.SetColor(if sel_count > 1 {
+                        &rgba(ar, ag, ab, 0.28)
+                    } else {
+                        &palette.pill_bg
+                    });
                     rt.FillRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
-                            rect: badge_rect,
+                            rect: pill_rect,
                             radiusX: 9.0,
                             radiusY: 9.0,
                         },
                         brush,
-                    );
-                    brush.SetColor(&rgba(ar, ag, ab, 0.55));
-                    rt.DrawRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: badge_rect,
-                            radiusX: 9.0,
-                            radiusY: 9.0,
-                        },
-                        brush,
-                        0.9,
-                        None,
                     );
                     draw_text(
                         rt,
-                        badge,
+                        &count_text,
                         &gfx.fmt_badge,
-                        &badge_rect,
+                        &pill_rect,
                         brush,
-                        palette.text_primary,
+                        if sel_count > 1 {
+                            palette.text_primary
+                        } else {
+                            palette.text_secondary
+                        },
+                    );
+                }
+
+                // Quiet crisp vector header buttons (Roll-up chevron, + Add, ⋯ Menu)
+                let chrome_alpha =
+                    if state.header_hovered || state.hovered_header_btn != HeaderButton::None {
+                        0.94
+                    } else {
+                        0.56
+                    };
+                draw_header_vector_btn(
+                    rt,
+                    brush,
+                    metrics.btn_rollup,
+                    if state.pane.rolled_up {
+                        HeaderIcon::ChevronRight
+                    } else {
+                        HeaderIcon::ChevronDown
+                    },
+                    state.hovered_header_btn == HeaderButton::RollUp,
+                    &palette,
+                    chrome_alpha,
+                );
+                draw_header_vector_btn(
+                    rt,
+                    brush,
+                    metrics.btn_add,
+                    HeaderIcon::Plus,
+                    state.hovered_header_btn == HeaderButton::AddItem,
+                    &palette,
+                    chrome_alpha,
+                );
+                draw_header_vector_btn(
+                    rt,
+                    brush,
+                    metrics.btn_menu,
+                    HeaderIcon::Dots,
+                    state.hovered_header_btn == HeaderButton::Menu,
+                    &palette,
+                    chrome_alpha,
+                );
+            }
+
+            // Tab Strip (rendered cleanly when Pane has 2+ tabs and isn't rolled up)
+            let top_chrome = metrics.header_h + metrics.tab_strip_h;
+            if state.pane.has_tabs() && !state.visually_rolled && h > top_chrome + 8.0 {
+                let tab_count = state.pane.tab_count();
+                for t_idx in 0..tab_count {
+                    let tr = metrics.tab_rect(t_idx, tab_count, w);
+                    let is_active = t_idx == state.pane.active_tab;
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: tr,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    };
+                    brush.SetColor(if is_active {
+                        &rgba(ar, ag, ab, 0.28)
+                    } else {
+                        &palette.pill_bg
+                    });
+                    rt.FillRoundedRectangle(&rr, brush);
+                    if is_active {
+                        brush.SetColor(&rgba(ar, ag, ab, 0.72));
+                        rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
+                    }
+                    draw_text(
+                        rt,
+                        state.pane.tab_title(t_idx),
+                        &gfx.fmt_badge,
+                        &tr,
+                        brush,
+                        if is_active {
+                            palette.text_primary
+                        } else {
+                            palette.text_secondary
+                        },
                     );
                 }
             }
 
-            // Item count (or active multi-selection count) pill
-            if count_pill_w > 0.0 {
-                let count_text = if sel_count > 1 {
-                    format!("{sel_count} sel")
-                } else {
-                    format!("{}", filtered.len())
-                };
-                let pill_rect = rect_f(w - 88.0 - count_pill_w, 9.0, w - 88.0, HEADER_HEIGHT_DIP - 9.0);
-                brush.SetColor(if sel_count > 1 {
-                    &rgba(ar, ag, ab, 0.28)
-                } else {
-                    &palette.pill_bg
-                });
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: pill_rect,
-                        radiusX: 9.0,
-                        radiusY: 9.0,
-                    },
-                    brush,
-                );
-                draw_text(
-                    rt,
-                    &count_text,
-                    &gfx.fmt_badge,
-                    &pill_rect,
-                    brush,
-                    if sel_count > 1 {
-                        palette.text_primary
-                    } else {
-                        palette.text_secondary
-                    },
-                );
-            }
-
-            // Quiet crisp vector header buttons (Roll-up chevron, + Add, ⋯ Menu) — brighten smoothly on hover
-            let chrome_alpha = if state.header_hovered || state.hovered_header_btn != HeaderButton::None {
-                0.94
-            } else {
-                0.56
-            };
-            draw_header_vector_btn(
-                rt,
-                brush,
-                metrics.btn_rollup,
-                if state.pane.rolled_up {
-                    HeaderIcon::ChevronRight
-                } else {
-                    HeaderIcon::ChevronDown
-                },
-                state.hovered_header_btn == HeaderButton::RollUp,
-                &palette,
-                chrome_alpha,
-            );
-            draw_header_vector_btn(
-                rt,
-                brush,
-                metrics.btn_add,
-                HeaderIcon::Plus,
-                state.hovered_header_btn == HeaderButton::AddItem,
-                &palette,
-                chrome_alpha,
-            );
-            draw_header_vector_btn(
-                rt,
-                brush,
-                metrics.btn_menu,
-                HeaderIcon::Dots,
-                state.hovered_header_btn == HeaderButton::Menu,
-                &palette,
-                chrome_alpha,
-            );
-
             // Inline type-to-filter chip if active
-            if !state.filter_text.is_empty() && h > HEADER_HEIGHT_DIP + 24.0 {
-                let chip = rect_f(12.0, HEADER_HEIGHT_DIP + 4.0, (w - 12.0).max(60.0), HEADER_HEIGHT_DIP + 24.0);
+            if !state.filter_text.is_empty() && h > top_chrome + 24.0 {
+                let chip = rect_f(12.0, top_chrome + 4.0, (w - 12.0).max(60.0), top_chrome + 24.0);
                 brush.SetColor(&rgba(ar, ag, ab, 0.22));
                 rt.FillRoundedRectangle(
                     &D2D1_ROUNDED_RECT {
@@ -907,12 +1028,12 @@ impl PaneRenderer {
                 draw_text(rt, &label, &gfx.fmt_badge, &chip, brush, palette.text_primary);
             }
 
-            // Body content (clipped below header)
-            if !state.visually_rolled && h > HEADER_HEIGHT_DIP + 16.0 {
+            // Body content (clipped below header & tab strip)
+            if !state.visually_rolled && h > top_chrome + 16.0 {
                 let clip_top = if state.filter_text.is_empty() {
-                    HEADER_HEIGHT_DIP + 2.0
+                    top_chrome + 2.0
                 } else {
-                    HEADER_HEIGHT_DIP + 26.0
+                    top_chrome + 26.0
                 };
                 let body_clip = rect_f(0.0, clip_top, w, h);
                 rt.PushAxisAlignedClip(
@@ -923,9 +1044,9 @@ impl PaneRenderer {
                 if filtered.is_empty() {
                     let empty_msg = if !state.filter_text.is_empty() {
                         "No matching items"
-                    } else if state.pane.filter.is_active() {
+                    } else if active_filter.is_active() {
                         "No matching file types yet — right-click header to edit filter"
-                    } else if state.pane.kind == PaneKind::FolderPortal {
+                    } else if state.pane.active_kind() == PaneKind::FolderPortal {
                         "Folder is empty — drop files here"
                     } else {
                         "Drop files, folders, or shortcuts here"

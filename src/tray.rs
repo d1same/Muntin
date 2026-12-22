@@ -33,6 +33,8 @@ pub const TRAY_CMD_QUIT: u32 = 3012;
 pub const TRAY_CMD_OPEN_RECYCLE_BIN: u32 = 3013;
 pub const TRAY_CMD_REORGANIZE: u32 = 3014;
 pub const TRAY_CMD_TIDY_LAYOUT: u32 = 3015;
+pub const TRAY_CMD_EXPORT_BACKUP: u32 = 3016;
+pub const TRAY_CMD_IMPORT_BACKUP: u32 = 3017;
 pub const TRAY_CMD_PAGE_BASE: u32 = 3100;
 
 pub struct TrayIcon {
@@ -105,6 +107,8 @@ impl TrayIcon {
             if !cfg.snapshots.is_empty() {
                 append(menu.0, TRAY_CMD_RESTORE_SNAPSHOT, "Restore Latest Snapshot");
             }
+            append(menu.0, TRAY_CMD_EXPORT_BACKUP, "Export Layout Backup (.json)...");
+            append(menu.0, TRAY_CMD_IMPORT_BACKUP, "Import Layout Backup (.json)...");
             append(menu.0, TRAY_CMD_REIMPORT_DESKTOP, "Sync New Desktop Items");
             append(menu.0, TRAY_CMD_REORGANIZE, "Re-Organize Desktop by Pane Rules");
             append(menu.0, TRAY_CMD_TIDY_LAYOUT, "Tidy Pane Layout (Align Grid)");

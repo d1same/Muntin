@@ -165,6 +165,16 @@ impl SearchOverlay {
                         path: item.path.clone(),
                     });
                 }
+                for tab in &pane.extra_tabs {
+                    let badge = format!("{} · {}", pane.title, tab.title);
+                    for item in &tab.items {
+                        inner.all_entries.push(SearchEntry {
+                            display_name: item.display_name.clone(),
+                            pane_title: badge.clone(),
+                            path: item.path.clone(),
+                        });
+                    }
+                }
             }
             inner.query.clear();
             inner.selected = 0;

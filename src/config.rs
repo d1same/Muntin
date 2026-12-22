@@ -1,7 +1,8 @@
 use crate::error::{MuntinError, Result};
 use crate::model::{
-    AppConfig, PaneItem, PaneKind, PaneModel, CONFIG_SCHEMA_VERSION, DESKTOP_PIN_HEIGHT,
-    DESKTOP_PIN_WIDTH, MAX_PANE_HEIGHT, MAX_PANE_WIDTH, MIN_PANE_HEIGHT, MIN_PANE_WIDTH,
+    AppConfig, PaneFilter, PaneItem, PaneKind, PaneModel, PaneTab, CONFIG_SCHEMA_VERSION,
+    DESKTOP_PIN_HEIGHT, DESKTOP_PIN_WIDTH, MAX_PANE_HEIGHT, MAX_PANE_WIDTH, MAX_TABS_PER_PANE,
+    MIN_PANE_HEIGHT, MIN_PANE_WIDTH,
 };
 use crate::rules::{has_reparse_ancestor, is_reparse_point, is_safe_user_path};
 use std::fs::{self, File, OpenOptions};
@@ -123,6 +124,52 @@ impl ConfigStore {
 
         atomic_replace_file(&tmp_path, &self.config_path)?;
         Ok(())
+    }
+
+    /// Exports a sanitized backup JSON of the user's complete Muntin layout & rules.
+    pub fn export_backup(cfg: &AppConfig, dst: &Path) -> Result<()> {
+        let dst_str = dst.to_string_lossy();
+        if !is_safe_user_path(&dst_str) || has_reparse_ancestor(dst) {
+            return Err(MuntinError::Security(
+                "Refusing to export backup to unsafe or symlinked path".into(),
+            ));
+        }
+        let mut clean = cfg.clone();
+        sanitize_config(&mut clean);
+        let payload = serde_json::to_vec_pretty(&clean)?;
+        if payload.len() as u64 > MAX_CONFIG_BYTES {
+            return Err(MuntinError::Validation("Backup exceeds maximum size".into()));
+        }
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(dst)?;
+        f.write_all(&payload)?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    /// Imports and strictly validates/sanitizes a layout backup JSON file (`<= 2 MiB`).
+    pub fn import_backup(src: &Path) -> Result<AppConfig> {
+        let src_str = src.to_string_lossy();
+        if !is_safe_user_path(&src_str) || has_reparse_ancestor(src) || is_reparse_point(src) {
+            return Err(MuntinError::Security(
+                "Refusing to import backup from unsafe or symlinked path".into(),
+            ));
+        }
+        let meta = fs::symlink_metadata(src)?;
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_CONFIG_BYTES {
+            return Err(MuntinError::Validation(
+                "Backup file is invalid or exceeds 2 MiB safety limit".into(),
+            ));
+        }
+        let mut raw = Vec::with_capacity(meta.len() as usize);
+        File::open(src)?.read_to_end(&mut raw)?;
+        let mut cfg: AppConfig = serde_json::from_slice(&raw)?;
+        sanitize_config(&mut cfg);
+        cfg.first_run_completed = true;
+        Ok(cfg)
     }
 }
 
@@ -319,12 +366,36 @@ fn sanitize_pane(pane: &mut PaneModel, page_count: usize) {
     }
 
     // Sanitize per-Pane format filter extensions & keyword
-    let cleaned_exts = crate::model::PaneFilter::parse_extensions_csv(
-        &pane.filter.extensions.join(","),
-    );
-    pane.filter.extensions = cleaned_exts;
-    pane.filter.name_contains = pane
-        .filter
+    sanitize_filter(&mut pane.filter);
+
+    if let Some(op) = pane.custom_opacity {
+        pane.custom_opacity = if op.is_finite() {
+            Some(op.clamp(0.15, 0.94))
+        } else {
+            None
+        };
+    }
+
+    if pane.kind == PaneKind::DesktopPin {
+        pane.filter = PaneFilter::default();
+        pane.custom_opacity = None;
+        pane.auto_hide_titlebar = false;
+        pane.extra_tabs.clear();
+        pane.active_tab = 0;
+    } else {
+        pane.extra_tabs.truncate(MAX_TABS_PER_PANE.saturating_sub(1));
+        for tab in &mut pane.extra_tabs {
+            sanitize_tab(tab);
+        }
+        if pane.active_tab > pane.extra_tabs.len() {
+            pane.active_tab = 0;
+        }
+    }
+}
+
+fn sanitize_filter(filter: &mut PaneFilter) {
+    filter.extensions = PaneFilter::parse_extensions_csv(&filter.extensions.join(","));
+    filter.name_contains = filter
         .name_contains
         .chars()
         .filter(|c| !c.is_control())
@@ -332,12 +403,59 @@ fn sanitize_pane(pane: &mut PaneModel, page_count: usize) {
         .collect::<String>()
         .trim()
         .to_string();
-    if !pane.filter.include_folders && !pane.filter.include_files {
-        pane.filter.include_files = true;
+    if !filter.include_folders && !filter.include_files {
+        filter.include_files = true;
     }
-    if pane.kind == PaneKind::DesktopPin {
-        pane.filter = crate::model::PaneFilter::default();
+}
+
+fn sanitize_tab(tab: &mut PaneTab) {
+    tab.id = tab
+        .id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect();
+    if tab.id.is_empty() {
+        tab.id = Uuid::new_v4().to_string();
     }
+    tab.title = tab
+        .title
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(36)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if tab.title.is_empty() {
+        tab.title = "Tab".to_string();
+    }
+    if tab.kind == PaneKind::DesktopPin {
+        tab.kind = PaneKind::VirtualGroup;
+    }
+    if tab.kind == PaneKind::FolderPortal {
+        let valid = tab
+            .portal_path
+            .as_deref()
+            .map(|p| is_safe_user_path(p) && !has_reparse_ancestor(Path::new(p)))
+            .unwrap_or(false);
+        if !valid {
+            tab.portal_path = None;
+            tab.kind = PaneKind::VirtualGroup;
+        }
+    } else {
+        tab.portal_path = None;
+    }
+    tab.items.truncate(MAX_ITEMS_PER_PANE);
+    tab.items.retain(|item| is_safe_user_path(&item.path));
+    for item in &mut tab.items {
+        item.display_name = item
+            .display_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(128)
+            .collect();
+    }
+    sanitize_filter(&mut tab.filter);
 }
 
 fn dirs_local_app_data() -> Result<PathBuf> {
@@ -443,6 +561,53 @@ mod tests {
         assert_eq!(b.x, -16384);
         assert_eq!(b.width, MIN_PANE_WIDTH);
         assert_eq!(b.height, MAX_PANE_HEIGHT);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backup_export_import_and_tabs_sanitization() {
+        let dir = std::env::temp_dir().join(format!("muntin-backup-test-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir");
+        let backup_file = dir.join("layout-backup.json");
+
+        let mut cfg = AppConfig::default();
+        cfg.appearance.chameleon_idle_fade = true;
+        cfg.appearance.show_page_bar = false;
+        let mut pane = PaneModel::new_virtual("Workspace", 40, 40, 360, 260);
+        pane.custom_opacity = Some(0.45);
+        pane.auto_hide_titlebar = true;
+        let mut tab = crate::model::PaneTab::new_virtual("PDFs");
+        tab.items.push(PaneItem {
+            display_name: "Invoice".into(),
+            path: r"C:\Users\Test\Desktop\Invoice.pdf".into(),
+            is_dir: false,
+            pinned: false,
+        });
+        tab.items.push(PaneItem {
+            display_name: "Evil".into(),
+            path: r"\\.\PhysicalDrive0".into(),
+            is_dir: false,
+            pinned: false,
+        });
+        pane.extra_tabs.push(tab);
+        pane.active_tab = 99; // Out of range -> must clamp to 0
+        cfg.panes.push(pane);
+
+        ConfigStore::export_backup(&cfg, &backup_file).expect("export backup");
+        let restored = ConfigStore::import_backup(&backup_file).expect("import backup");
+
+        assert!(restored.appearance.chameleon_idle_fade);
+        assert!(!restored.appearance.show_page_bar);
+        assert_eq!(restored.panes.len(), 1);
+        let rp = &restored.panes[0];
+        assert_eq!(rp.custom_opacity, Some(0.45));
+        assert!(rp.auto_hide_titlebar);
+        assert_eq!(rp.active_tab, 0);
+        assert_eq!(rp.extra_tabs.len(), 1);
+        assert_eq!(rp.extra_tabs[0].title, "PDFs");
+        assert_eq!(rp.extra_tabs[0].items.len(), 1);
+        assert_eq!(rp.extra_tabs[0].items[0].display_name, "Invoice");
 
         let _ = fs::remove_dir_all(&dir);
     }

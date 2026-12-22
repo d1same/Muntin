@@ -11,7 +11,8 @@ use crate::icon_cache::IconCache;
 use crate::model::{
     AccentTint, AppearanceSettings, FormatPreset, PaneKind, PaneModel, SortOrder,
     DESKTOP_PIN_HEIGHT, DESKTOP_PIN_WIDTH, HEADER_HEIGHT_DIP, MAX_PANE_HEIGHT, MAX_PANE_WIDTH,
-    MIN_PANE_HEIGHT, MIN_PANE_WIDTH, NEW_ITEMS_PANE_TITLE, RECYCLE_BIN_VIRTUAL_PATH,
+    MAX_TABS_PER_PANE, MIN_PANE_HEIGHT, MIN_PANE_WIDTH, NEW_ITEMS_PANE_TITLE,
+    RECYCLE_BIN_VIRTUAL_PATH,
 };
 use crate::renderer::{
     rect_f, rects_intersect, GraphicsContext, HeaderButton, PaneLayoutMetrics, PaneRenderState,
@@ -31,23 +32,25 @@ use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+const WM_NCMOUSELEAVE: u32 = 0x02A2;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_CONTROL, VK_DELETE, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TME_NONCLIENT,
+    TRACKMOUSEEVENT, VK_CONTROL, VK_DELETE, VK_F2, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect,
     GetCursorPos, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, RegisterClassExW,
-    SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
+    SendMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu,
     CS_DBLCLKS, GWLP_USERDATA, HMENU, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT,
     HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW,
-    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MINMAXINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    IDC_SIZEALL, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MINMAXINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
     WINDOWPOS, WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND,
     WM_EXITSIZEMOVE,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCMOUSEMOVE, WM_PAINT,
+    WM_RBUTTONUP, WM_SIZE,
     WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
     WS_EX_ACCEPTFILES, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP, WS_THICKFRAME,
 };
@@ -67,6 +70,8 @@ const CMD_RETURN_TO_PANE: u32 = 1007;
 const CMD_RECYCLE_ITEM: u32 = 1008;
 const CMD_EMPTY_RECYCLE_BIN: u32 = 1009;
 const CMD_CLEAR_SELECTION: u32 = 1010;
+const CMD_COPY_ITEMS: u32 = 1011;
+const CMD_RENAME_FILE: u32 = 1012;
 
 const CMD_TOGGLE_ROLLUP: u32 = 2001;
 const CMD_TOGGLE_LOCK: u32 = 2002;
@@ -80,9 +85,19 @@ const CMD_OPEN_PORTAL_DIR: u32 = 2007;
 const CMD_DELETE_PANE: u32 = 2008;
 const CMD_EDIT_PANE: u32 = 2009;
 const CMD_TOGGLE_AUTO_COLLECT: u32 = 2012;
+const CMD_TOGGLE_AUTOHIDE_TITLE: u32 = 2013;
+const CMD_ADD_TAB_VIRTUAL: u32 = 2014;
+const CMD_ADD_TAB_PORTAL: u32 = 2015;
+const CMD_CLOSE_ACTIVE_TAB: u32 = 2016;
+const CMD_OPACITY_DEFAULT: u32 = 2020;
+const CMD_OPACITY_20: u32 = 2021;
+const CMD_OPACITY_45: u32 = 2022;
+const CMD_OPACITY_70: u32 = 2023;
+const CMD_OPACITY_90: u32 = 2024;
 const CMD_ACCENT_BASE: u32 = 2100;
 const CMD_FORMAT_PRESET_BASE: u32 = 2200;
 const CMD_MOVE_TO_PANE_BASE: u32 = 2300;
+const CMD_MERGE_PANE_TAB_BASE: u32 = 2400;
 
 #[derive(Debug, Clone)]
 pub enum PaneAction {
@@ -101,6 +116,21 @@ pub enum PaneAction {
         dst_pane_id: String,
         paths: Vec<String>,
     },
+    ItemsDraggedToScreen {
+        src_pane_id: String,
+        paths: Vec<String>,
+        screen_x: i32,
+        screen_y: i32,
+    },
+    CopyItems { paths: Vec<String> },
+    RenameFileOnDisk { path: String },
+    SelectTab { pane_id: String, tab_idx: usize },
+    AddVirtualTab { pane_id: String },
+    AddPortalTab { pane_id: String },
+    MergePaneAsTab { dst_pane_id: String, src_pane_id: String },
+    CloseActiveTab { pane_id: String },
+    SetCustomOpacity { pane_id: String, opacity: Option<f32> },
+    ToggleAutoHideTitlebar { pane_id: String },
     FilesDropped { pane_id: String, paths: Vec<String> },
     MovedOrResized {
         pane_id: String,
@@ -149,8 +179,12 @@ struct PaneWindowInner {
     marquee_current: Option<(f32, f32)>,
     marquee_active: bool,
     marquee_base_selection: HashSet<String>,
+    item_drag_origin: Option<(f32, f32)>,
+    item_drag_active: bool,
+    item_drag_paths: Vec<String>,
     hovered_header_btn: HeaderButton,
     header_hovered: bool,
+    pane_hovered: bool,
     mouse_tracking: bool,
     hover_unfurled: bool,
     drag_over: bool,
@@ -231,8 +265,12 @@ impl PaneWindow {
             marquee_current: None,
             marquee_active: false,
             marquee_base_selection: HashSet::new(),
+            item_drag_origin: None,
+            item_drag_active: false,
+            item_drag_paths: Vec::new(),
             hovered_header_btn: HeaderButton::None,
             header_hovered: false,
+            pane_hovered: false,
             mouse_tracking: false,
             hover_unfurled: false,
             drag_over: false,
@@ -329,11 +367,17 @@ impl PaneWindow {
                 || inner.model.y != model.y
                 || inner.model.width != model.width
                 || inner.model.height != model.height;
+            let tab_changed = inner.model.active_tab != model.active_tab;
 
             inner.model = model.clone();
             inner.appearance = appearance.clone();
+            if tab_changed {
+                inner.scroll_y = 0.0;
+                inner.hovered_item = None;
+                inner.selection_anchor = None;
+            }
             let valid_keys: HashSet<String> = model
-                .items
+                .active_items()
                 .iter()
                 .map(|i| i.path.to_ascii_lowercase())
                 .collect();
@@ -447,6 +491,14 @@ impl Drop for PaneWindow {
             }
         }
     }
+}
+
+fn show_header_now(inner: &PaneWindowInner) -> bool {
+    !inner.model.auto_hide_titlebar
+        || inner.pane_hovered
+        || inner.peek_active
+        || inner.model.rolled_up
+        || inner.item_drag_active
 }
 
 fn start_height_animation(inner: &mut PaneWindowInner, target_h: f32) {
@@ -596,12 +648,15 @@ unsafe extern "system" fn pane_wnd_proc(
             }
 
             // Header bar drags the Pane unless hovering one of the header buttons
-            if (ly as f32) < HEADER_HEIGHT_DIP {
+            let show_hdr = show_header_now(inner);
+            if show_hdr && (ly as f32) < HEADER_HEIGHT_DIP {
                 let metrics = PaneLayoutMetrics::compute(
                     w as f32,
                     h as f32,
-                    inner.model.items.len(),
+                    inner.model.active_items().len(),
                     &inner.appearance,
+                    inner.model.has_tabs(),
+                    show_hdr,
                 );
                 if metrics.hit_test_header_button(lx as f32, ly as f32) == HeaderButton::None
                     && !inner.model.locked
@@ -611,6 +666,26 @@ unsafe extern "system" fn pane_wnd_proc(
             }
 
             LRESULT(HTCLIENT as isize)
+        }
+
+        WM_NCMOUSEMOVE => {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE | TME_NONCLIENT,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            let _ = TrackMouseEvent(&mut tme);
+            if !inner.pane_hovered || !inner.header_hovered {
+                inner.pane_hovered = true;
+                inner.header_hovered = true;
+                let _ = InvalidateRect(hwnd, None, false);
+            }
+            if inner.model.rolled_up && inner.appearance.roll_up_on_hover && !inner.hover_unfurled {
+                inner.hover_unfurled = true;
+                start_height_animation(inner, inner.model.height as f32);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
 
         WM_EXITSIZEMOVE => {
@@ -667,6 +742,12 @@ unsafe extern "system" fn pane_wnd_proc(
                 inner.mouse_tracking = true;
             }
 
+            let mut need_repaint = false;
+            if !inner.pane_hovered {
+                inner.pane_hovered = true;
+                need_repaint = true;
+            }
+
             // Hover-unfurl when rolled up!
             if inner.model.rolled_up && inner.appearance.roll_up_on_hover && !inner.hover_unfurled {
                 inner.hover_unfurled = true;
@@ -693,22 +774,48 @@ unsafe extern "system" fn pane_wnd_proc(
                         inner.pin_drag_origin = None;
                     }
                 }
-                if inner.hovered_item != Some(0) {
+                if inner.hovered_item != Some(0) || need_repaint {
                     inner.hovered_item = Some(0);
                     let _ = InvalidateRect(hwnd, None, false);
                 }
                 return LRESULT(0);
             }
 
+            // Cross-Pane / Desktop-Pin drag-to-move for selected item(s)
+            if let Some((ox, oy)) = inner.item_drag_origin {
+                let left_down = (wparam.0 & 1) != 0;
+                if !left_down {
+                    inner.item_drag_origin = None;
+                    inner.item_drag_active = false;
+                    inner.item_drag_paths.clear();
+                    let _ = ReleaseCapture();
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+                if !inner.item_drag_active && ((x - ox).abs() > 6.0 || (y - oy).abs() > 6.0) {
+                    inner.item_drag_active = true;
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                if inner.item_drag_active {
+                    if let Ok(cur) = LoadCursorW(None, IDC_SIZEALL) {
+                        SetCursor(cur);
+                    }
+                    return LRESULT(0);
+                }
+            }
+
             let mut cr = RECT::default();
             let _ = GetClientRect(hwnd, &mut cr);
             let indices = filtered_indices(inner);
             let count = indices.len();
+            let show_hdr = show_header_now(inner);
             let metrics = PaneLayoutMetrics::compute(
                 cr.right as f32,
                 cr.bottom as f32,
                 count,
                 &inner.appearance,
+                inner.model.has_tabs(),
+                show_hdr,
             );
 
             // Explorer-style rubber-band marquee drag-selection inside Pane/Portal body
@@ -728,19 +835,20 @@ unsafe extern "system" fn pane_wnd_proc(
                 }
                 if inner.marquee_active {
                     let clip_top = if inner.filter_text.is_empty() {
-                        HEADER_HEIGHT_DIP + 2.0
+                        metrics.grid_top - 4.0
                     } else {
-                        HEADER_HEIGHT_DIP + 26.0
+                        metrics.grid_top + 20.0
                     };
                     let cx = x.clamp(0.0, (cr.right as f32).max(1.0));
                     let cy = y.clamp(clip_top, (cr.bottom as f32).max(clip_top + 1.0));
                     inner.marquee_current = Some((cx, cy));
                     let sel_rect = normalize_marquee_rect((ox, oy), (cx, cy));
                     inner.selected_paths = inner.marquee_base_selection.clone();
+                    let active_items = inner.model.active_items();
                     for (vis_idx, &real_idx) in indices.iter().enumerate() {
                         let cell = metrics.item_rect(vis_idx, inner.scroll_y);
                         if rects_intersect(sel_rect, cell) {
-                            if let Some(it) = inner.model.items.get(real_idx) {
+                            if let Some(it) = active_items.get(real_idx) {
                                 inner.selected_paths.insert(it.path.to_ascii_lowercase());
                             }
                         }
@@ -750,7 +858,7 @@ unsafe extern "system" fn pane_wnd_proc(
                 }
             }
 
-            let new_header_hovered = y < HEADER_HEIGHT_DIP;
+            let new_header_hovered = show_hdr && y < HEADER_HEIGHT_DIP;
             let new_btn = metrics.hit_test_header_button(x, y);
             let new_item = if inner.model.rolled_up && !inner.hover_unfurled {
                 None
@@ -758,7 +866,8 @@ unsafe extern "system" fn pane_wnd_proc(
                 metrics.hit_test_item(x, y, count, inner.scroll_y)
             };
 
-            if new_header_hovered != inner.header_hovered
+            if need_repaint
+                || new_header_hovered != inner.header_hovered
                 || new_btn != inner.hovered_header_btn
                 || new_item != inner.hovered_item
             {
@@ -770,25 +879,26 @@ unsafe extern "system" fn pane_wnd_proc(
             LRESULT(0)
         }
 
-        WM_MOUSELEAVE => {
+        WM_MOUSELEAVE | WM_NCMOUSELEAVE => {
             inner.mouse_tracking = false;
             inner.header_hovered = false;
             inner.hovered_header_btn = HeaderButton::None;
             inner.hovered_item = None;
             inner.pin_drag_origin = None;
-            if inner.model.rolled_up && inner.hover_unfurled {
-                // Only roll back up if cursor genuinely left the window rect (ignore transient non-client hops)
-                let mut pt = POINT::default();
-                let mut rc = RECT::default();
-                if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rc).is_ok() {
-                    let inside = pt.x >= rc.left
-                        && pt.x <= rc.right
-                        && pt.y >= rc.top
-                        && pt.y <= rc.bottom;
-                    if !inside {
-                        inner.hover_unfurled = false;
-                        start_height_animation(inner, HEADER_HEIGHT_DIP);
-                    }
+
+            let mut pt = POINT::default();
+            let mut rc = RECT::default();
+            let inside = GetCursorPos(&mut pt).is_ok()
+                && GetWindowRect(hwnd, &mut rc).is_ok()
+                && pt.x >= rc.left
+                && pt.x <= rc.right
+                && pt.y >= rc.top
+                && pt.y <= rc.bottom;
+            if !inside {
+                inner.pane_hovered = false;
+                if inner.model.rolled_up && inner.hover_unfurled {
+                    inner.hover_unfurled = false;
+                    start_height_animation(inner, HEADER_HEIGHT_DIP);
                 }
             }
             let _ = InvalidateRect(hwnd, None, false);
@@ -806,11 +916,14 @@ unsafe extern "system" fn pane_wnd_proc(
             let mut cr = RECT::default();
             let _ = GetClientRect(hwnd, &mut cr);
             let indices = filtered_indices(inner);
+            let show_hdr = show_header_now(inner);
             let metrics = PaneLayoutMetrics::compute(
                 cr.right as f32,
                 cr.bottom as f32,
                 indices.len(),
                 &inner.appearance,
+                inner.model.has_tabs(),
+                show_hdr,
             );
             match metrics.hit_test_header_button(x, y) {
                 HeaderButton::RollUp => {
@@ -830,25 +943,30 @@ unsafe extern "system" fn pane_wnd_proc(
                     show_header_context_menu(hwnd, inner);
                 }
                 HeaderButton::None => {
-                    if y >= HEADER_HEIGHT_DIP {
+                    // Check clickable Tab Strip pills first
+                    if let Some(tab_idx) =
+                        metrics.hit_test_tab(x, y, inner.model.tab_count(), cr.right as f32)
+                    {
+                        if tab_idx != inner.model.active_tab {
+                            inner.on_action.borrow_mut().push(PaneAction::SelectTab {
+                                pane_id: inner.model.id.clone(),
+                                tab_idx,
+                            });
+                        }
+                        return LRESULT(0);
+                    }
+
+                    if y >= metrics.grid_top - 4.0 {
                         let ctrl_down = GetKeyState(VK_CONTROL.0 as i32) < 0;
                         let shift_down = GetKeyState(VK_SHIFT.0 as i32) < 0;
-                        // Arm marquee drag-selection (activates once cursor moves > 5px)
-                        inner.marquee_origin = Some((x, y));
-                        inner.marquee_current = Some((x, y));
-                        inner.marquee_active = false;
-                        inner.marquee_base_selection = if ctrl_down {
-                            inner.selected_paths.clone()
-                        } else {
-                            HashSet::new()
-                        };
-                        let _ = SetCapture(hwnd);
+                        let alt_down = GetKeyState(VK_MENU.0 as i32) < 0;
+                        let hit_vis =
+                            metrics.hit_test_item(x, y, indices.len(), inner.scroll_y);
 
-                        if let Some(vis_idx) =
-                            metrics.hit_test_item(x, y, indices.len(), inner.scroll_y)
-                        {
+                        if let Some(vis_idx) = hit_vis {
+                            let active_items = inner.model.active_items();
                             if let Some(&real_idx) = indices.get(vis_idx) {
-                                if let Some(item) = inner.model.items.get(real_idx) {
+                                if let Some(item) = active_items.get(real_idx) {
                                     let key = item.path.to_ascii_lowercase();
                                     if shift_down {
                                         let anchor = inner.selection_anchor.unwrap_or(vis_idx);
@@ -861,7 +979,7 @@ unsafe extern "system" fn pane_wnd_proc(
                                             (vis_idx, anchor)
                                         };
                                         for &r_idx in &indices[lo..=hi] {
-                                            if let Some(it) = inner.model.items.get(r_idx) {
+                                            if let Some(it) = active_items.get(r_idx) {
                                                 inner
                                                     .selected_paths
                                                     .insert(it.path.to_ascii_lowercase());
@@ -872,18 +990,51 @@ unsafe extern "system" fn pane_wnd_proc(
                                             inner.selected_paths.insert(key);
                                         }
                                         inner.selection_anchor = Some(vis_idx);
-                                    } else {
+                                    } else if !inner.selected_paths.contains(&key) {
                                         inner.selected_paths.clear();
                                         inner.selected_paths.insert(key);
                                         inner.selection_anchor = Some(vis_idx);
                                     }
+
+                                    // Arm cross-Pane / Desktop-Pin drag unless Alt is held (Alt forces marquee)
+                                    if !alt_down {
+                                        let drag_paths = collect_selected_paths(inner);
+                                        if !drag_paths.is_empty() {
+                                            inner.item_drag_origin = Some((x, y));
+                                            inner.item_drag_active = false;
+                                            inner.item_drag_paths = drag_paths;
+                                            let _ = SetCapture(hwnd);
+                                        }
+                                    } else {
+                                        inner.marquee_origin = Some((x, y));
+                                        inner.marquee_current = Some((x, y));
+                                        inner.marquee_active = false;
+                                        inner.marquee_base_selection = if ctrl_down {
+                                            inner.selected_paths.clone()
+                                        } else {
+                                            HashSet::new()
+                                        };
+                                        let _ = SetCapture(hwnd);
+                                    }
                                     let _ = InvalidateRect(hwnd, None, false);
                                 }
                             }
-                        } else if !ctrl_down && !shift_down && !inner.selected_paths.is_empty() {
-                            inner.selected_paths.clear();
-                            inner.selection_anchor = None;
-                            let _ = InvalidateRect(hwnd, None, false);
+                        } else {
+                            // Drag starting on empty space draws Explorer-style marquee box
+                            if !ctrl_down && !shift_down && !inner.selected_paths.is_empty() {
+                                inner.selected_paths.clear();
+                                inner.selection_anchor = None;
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
+                            inner.marquee_origin = Some((x, y));
+                            inner.marquee_current = Some((x, y));
+                            inner.marquee_active = false;
+                            inner.marquee_base_selection = if ctrl_down {
+                                inner.selected_paths.clone()
+                            } else {
+                                HashSet::new()
+                            };
+                            let _ = SetCapture(hwnd);
                         }
                     }
                 }
@@ -893,6 +1044,30 @@ unsafe extern "system" fn pane_wnd_proc(
 
         WM_LBUTTONUP => {
             inner.pin_drag_origin = None;
+            if inner.item_drag_origin.is_some() {
+                let was_drag = inner.item_drag_active;
+                let drag_paths = std::mem::take(&mut inner.item_drag_paths);
+                inner.item_drag_origin = None;
+                inner.item_drag_active = false;
+                let _ = ReleaseCapture();
+                if was_drag && !drag_paths.is_empty() {
+                    let mut pt = POINT::default();
+                    if GetCursorPos(&mut pt).is_ok() {
+                        inner
+                            .on_action
+                            .borrow_mut()
+                            .push(PaneAction::ItemsDraggedToScreen {
+                                src_pane_id: inner.model.id.clone(),
+                                paths: drag_paths,
+                                screen_x: pt.x,
+                                screen_y: pt.y,
+                            });
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             let was_marquee = inner.marquee_active;
             if inner.marquee_origin.is_some() {
                 inner.marquee_origin = None;
@@ -928,11 +1103,21 @@ unsafe extern "system" fn pane_wnd_proc(
         }
 
         WM_CAPTURECHANGED => {
+            let mut dirty = false;
             if inner.marquee_origin.is_some() || inner.marquee_active {
                 inner.marquee_origin = None;
                 inner.marquee_current = None;
                 inner.marquee_active = false;
                 inner.marquee_base_selection.clear();
+                dirty = true;
+            }
+            if inner.item_drag_origin.is_some() || inner.item_drag_active {
+                inner.item_drag_origin = None;
+                inner.item_drag_active = false;
+                inner.item_drag_paths.clear();
+                dirty = true;
+            }
+            if dirty {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -950,7 +1135,8 @@ unsafe extern "system" fn pane_wnd_proc(
             }
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            if y < HEADER_HEIGHT_DIP {
+            let show_hdr = show_header_now(inner);
+            if show_hdr && y < HEADER_HEIGHT_DIP {
                 inner.on_action.borrow_mut().push(PaneAction::ToggleRollUp {
                     pane_id: inner.model.id.clone(),
                 });
@@ -975,21 +1161,19 @@ unsafe extern "system" fn pane_wnd_proc(
             let lx = (pt.x - rc.left) as f32;
             let ly = (pt.y - rc.top) as f32;
 
-            if ly >= HEADER_HEIGHT_DIP {
-                if let Some(path) = hit_test_filtered_path(hwnd, inner, lx, ly) {
-                    let key = path.to_ascii_lowercase();
-                    if !inner.selected_paths.contains(&key) {
-                        inner.selected_paths.clear();
-                        inner.selected_paths.insert(key);
-                        let _ = InvalidateRect(hwnd, None, false);
-                    }
-                    if inner.selected_paths.len() > 1 {
-                        show_multi_item_context_menu(hwnd, inner);
-                    } else {
-                        show_item_context_menu(hwnd, inner, &path);
-                    }
-                    return LRESULT(0);
+            if let Some(path) = hit_test_filtered_path(hwnd, inner, lx, ly) {
+                let key = path.to_ascii_lowercase();
+                if !inner.selected_paths.contains(&key) {
+                    inner.selected_paths.clear();
+                    inner.selected_paths.insert(key);
+                    let _ = InvalidateRect(hwnd, None, false);
                 }
+                if inner.selected_paths.len() > 1 {
+                    show_multi_item_context_menu(hwnd, inner);
+                } else {
+                    show_item_context_menu(hwnd, inner, &path);
+                }
+                return LRESULT(0);
             }
             show_header_context_menu(hwnd, inner);
             LRESULT(0)
@@ -1005,6 +1189,8 @@ unsafe extern "system" fn pane_wnd_proc(
                 cr.bottom as f32,
                 count,
                 &inner.appearance,
+                inner.model.has_tabs(),
+                show_header_now(inner),
             );
             inner.scroll_y = (inner.scroll_y - (delta / 120.0) * 44.0).clamp(0.0, metrics.max_scroll);
             let _ = InvalidateRect(hwnd, None, false);
@@ -1039,12 +1225,34 @@ unsafe extern "system" fn pane_wnd_proc(
                 }
             } else if ctrl_down && wparam.0 == b'A' as usize {
                 inner.selected_paths.clear();
+                let active_items = inner.model.active_items();
                 for real_idx in filtered_indices(inner) {
-                    if let Some(it) = inner.model.items.get(real_idx) {
+                    if let Some(it) = active_items.get(real_idx) {
                         inner.selected_paths.insert(it.path.to_ascii_lowercase());
                     }
                 }
                 let _ = InvalidateRect(hwnd, None, false);
+            } else if ctrl_down && wparam.0 == b'C' as usize && !inner.selected_paths.is_empty() {
+                let paths: Vec<String> = collect_selected_paths(inner)
+                    .into_iter()
+                    .filter(|p| p != RECYCLE_BIN_VIRTUAL_PATH)
+                    .collect();
+                if !paths.is_empty() {
+                    inner
+                        .on_action
+                        .borrow_mut()
+                        .push(PaneAction::CopyItems { paths });
+                }
+            } else if wparam.0 == VK_F2.0 as usize && inner.selected_paths.len() == 1 {
+                let paths = collect_selected_paths(inner);
+                if let Some(path) = paths.into_iter().next() {
+                    if path != RECYCLE_BIN_VIRTUAL_PATH {
+                        inner
+                            .on_action
+                            .borrow_mut()
+                            .push(PaneAction::RenameFileOnDisk { path });
+                    }
+                }
             } else if wparam.0 == VK_DELETE.0 as usize && !inner.selected_paths.is_empty() {
                 let paths = collect_selected_paths(inner);
                 if !paths.is_empty() {
@@ -1136,7 +1344,13 @@ unsafe extern "system" fn pane_wnd_proc(
                     marquee_rect,
                     hovered_header_btn: inner.hovered_header_btn,
                     header_hovered: inner.header_hovered,
+                    pane_hovered: inner.pane_hovered,
                     drag_over: inner.drag_over,
+                    dragging_item_count: if inner.item_drag_active {
+                        inner.item_drag_paths.len()
+                    } else {
+                        0
+                    },
                     scroll_y: inner.scroll_y,
                     filter_text: &inner.filter_text,
                     visually_rolled: inner.model.rolled_up
@@ -1172,12 +1386,13 @@ unsafe extern "system" fn pane_wnd_proc(
 
 fn filtered_indices(inner: &PaneWindowInner) -> Vec<usize> {
     let q = inner.filter_text.to_ascii_lowercase();
+    let filter = inner.model.active_filter();
     inner
         .model
-        .items
+        .active_items()
         .iter()
         .enumerate()
-        .filter(|(_, item)| inner.model.filter.matches_item(item))
+        .filter(|(_, item)| filter.matches_item(item))
         .filter(|(_, item)| q.is_empty() || item.display_name.to_ascii_lowercase().contains(&q))
         .map(|(i, _)| i)
         .collect()
@@ -1197,16 +1412,22 @@ unsafe fn hit_test_filtered_path(
         cr.bottom as f32,
         indices.len(),
         &inner.appearance,
+        inner.model.has_tabs(),
+        show_header_now(inner),
     );
     let vis_idx = metrics.hit_test_item(x, y, indices.len(), inner.scroll_y)?;
     let real_idx = *indices.get(vis_idx)?;
-    inner.model.items.get(real_idx).map(|i| i.path.clone())
+    inner
+        .model
+        .active_items()
+        .get(real_idx)
+        .map(|i| i.path.clone())
 }
 
 fn collect_selected_paths(inner: &PaneWindowInner) -> Vec<String> {
     inner
         .model
-        .items
+        .active_items()
         .iter()
         .filter(|i| inner.selected_paths.contains(&i.path.to_ascii_lowercase()))
         .map(|i| i.path.clone())
@@ -1240,6 +1461,13 @@ unsafe fn show_multi_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) 
         .collect();
 
     append_item(menu.0, CMD_OPEN_ITEM, &format!("Open {count} Selected Items"));
+    if !real_paths.is_empty() {
+        append_item(
+            menu.0,
+            CMD_COPY_ITEMS,
+            &format!("Copy {} File(s)  (Ctrl+C)", real_paths.len()),
+        );
+    }
     if !move_targets.is_empty() {
         if let Ok(sub) = CreatePopupMenu() {
             for (i, (_, title)) in move_targets.iter().enumerate() {
@@ -1256,7 +1484,7 @@ unsafe fn show_multi_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) 
             &format!("Move {} Item(s) to Recycle Bin", real_paths.len()),
         );
     }
-    if inner.model.kind == PaneKind::VirtualGroup {
+    if inner.model.active_kind() == PaneKind::VirtualGroup {
         let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
         append_item(
             menu.0,
@@ -1285,6 +1513,14 @@ unsafe fn show_multi_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) 
             let mut q = inner.on_action.borrow_mut();
             for p in paths.into_iter().take(16) {
                 q.push(PaneAction::OpenItem { path: p });
+            }
+        }
+        CMD_COPY_ITEMS => {
+            if !real_paths.is_empty() {
+                inner
+                    .on_action
+                    .borrow_mut()
+                    .push(PaneAction::CopyItems { paths: real_paths });
             }
         }
         CMD_RECYCLE_ITEM => {
@@ -1332,7 +1568,7 @@ unsafe fn show_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner, path: 
     let is_recycle_bin = path == RECYCLE_BIN_VIRTUAL_PATH;
     let is_pinned = inner
         .model
-        .items
+        .active_items()
         .iter()
         .find(|i| i.path.eq_ignore_ascii_case(path))
         .map(|i| i.pinned)
@@ -1350,6 +1586,8 @@ unsafe fn show_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner, path: 
     if is_recycle_bin {
         append_item(menu.0, CMD_EMPTY_RECYCLE_BIN, "Empty Recycle Bin...");
     } else {
+        append_item(menu.0, CMD_COPY_ITEMS, "Copy File  (Ctrl+C)");
+        append_item(menu.0, CMD_RENAME_FILE, "Rename File...  (F2)");
         append_item(menu.0, CMD_REVEAL_ITEM, "Open File Location");
     }
     append_item(
@@ -1385,7 +1623,7 @@ unsafe fn show_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner, path: 
         append_item(menu.0, CMD_RECYCLE_ITEM, "Move to Recycle Bin");
         append_item(menu.0, CMD_PROPS_ITEM, "Properties");
     }
-    if inner.model.kind == PaneKind::VirtualGroup {
+    if inner.model.active_kind() == PaneKind::VirtualGroup {
         let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
         append_item(menu.0, CMD_REMOVE_ITEM, "Remove from Pane (Keeps File)");
     }
@@ -1407,6 +1645,15 @@ unsafe fn show_item_context_menu(hwnd: HWND, inner: &mut PaneWindowInner, path: 
         CMD_OPEN_ITEM => inner.on_action.borrow_mut().push(PaneAction::OpenItem {
             path: path.to_string(),
         }),
+        CMD_COPY_ITEMS => inner.on_action.borrow_mut().push(PaneAction::CopyItems {
+            paths: vec![path.to_string()],
+        }),
+        CMD_RENAME_FILE => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::RenameFileOnDisk {
+                path: path.to_string(),
+            }),
         CMD_EMPTY_RECYCLE_BIN => inner
             .on_action
             .borrow_mut()
@@ -1544,18 +1791,21 @@ unsafe fn show_header_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) {
         return;
     };
     let menu = OwnedHmenu(hmenu);
+    let active_filter = inner.model.active_filter();
+    let active_kind = inner.model.active_kind();
+    let active_sort = inner.model.active_sort_order();
 
     append_item(menu.0, CMD_EDIT_PANE, "Rename & Edit Format Rules...");
     if let Ok(sub) = CreatePopupMenu() {
         for (i, preset) in FormatPreset::ALL.iter().enumerate() {
             let p_filter = preset.to_filter(false);
             let is_match = if *preset == FormatPreset::All {
-                !inner.model.filter.is_active()
+                !active_filter.is_active()
             } else {
-                inner.model.filter.extensions == p_filter.extensions
-                    && inner.model.filter.include_folders == p_filter.include_folders
-                    && inner.model.filter.include_files == p_filter.include_files
-                    && inner.model.filter.name_contains.is_empty()
+                active_filter.extensions == p_filter.extensions
+                    && active_filter.include_folders == p_filter.include_folders
+                    && active_filter.include_files == p_filter.include_files
+                    && active_filter.name_contains.is_empty()
             };
             append_checked(
                 sub,
@@ -1569,14 +1819,55 @@ unsafe fn show_header_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) {
         let lbl = to_wide("Format Filter");
         let _ = AppendMenuW(menu.0, MF_POPUP, sub.0 as usize, PCWSTR(lbl.as_ptr()));
     }
-    if inner.model.kind == PaneKind::VirtualGroup && inner.model.filter.is_active() {
+    if active_kind == PaneKind::VirtualGroup && active_filter.is_active() {
         append_checked(
             menu.0,
             CMD_TOGGLE_AUTO_COLLECT,
             "Auto-Collect Matching Desktop Items",
-            inner.model.filter.auto_collect_desktop,
+            active_filter.auto_collect_desktop,
         );
     }
+
+    // Tabs submenu (multi-tab Panes — 1 window, 1 swapchain, zero extra overhead)
+    let merge_targets: Vec<(String, String)> = inner
+        .pane_list
+        .borrow()
+        .iter()
+        .filter(|(id, _)| id != &inner.model.id)
+        .take(32)
+        .cloned()
+        .collect();
+    if let Ok(tab_sub) = CreatePopupMenu() {
+        if inner.model.tab_count() < MAX_TABS_PER_PANE {
+            append_item(tab_sub, CMD_ADD_TAB_VIRTUAL, "+ Add New Virtual Tab");
+            append_item(tab_sub, CMD_ADD_TAB_PORTAL, "+ Add Folder Portal Tab...");
+            if !merge_targets.is_empty() {
+                if let Ok(merge_sub) = CreatePopupMenu() {
+                    for (i, (_, title)) in merge_targets.iter().enumerate() {
+                        append_item(merge_sub, CMD_MERGE_PANE_TAB_BASE + i as u32, title);
+                    }
+                    let mlbl = to_wide("Merge Another Pane as Tab");
+                    let _ = AppendMenuW(
+                        tab_sub,
+                        MF_POPUP,
+                        merge_sub.0 as usize,
+                        PCWSTR(mlbl.as_ptr()),
+                    );
+                }
+            }
+        }
+        if inner.model.has_tabs() {
+            let _ = AppendMenuW(tab_sub, MF_SEPARATOR, 0, PCWSTR::null());
+            append_item(
+                tab_sub,
+                CMD_CLOSE_ACTIVE_TAB,
+                &format!("Close Tab \"{}\"", inner.model.active_title()),
+            );
+        }
+        let lbl = to_wide("Tabs");
+        let _ = AppendMenuW(menu.0, MF_POPUP, tab_sub.0 as usize, PCWSTR(lbl.as_ptr()));
+    }
+
     let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
 
     append_item(
@@ -1588,9 +1879,45 @@ unsafe fn show_header_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) {
             "Roll Up Pane"
         },
     );
+    append_checked(
+        menu.0,
+        CMD_TOGGLE_AUTOHIDE_TITLE,
+        "Auto-Hide Title Bar (Show on Hover)",
+        inner.model.auto_hide_titlebar,
+    );
+    if let Ok(op_sub) = CreatePopupMenu() {
+        let cur = inner.model.custom_opacity;
+        append_checked(op_sub, CMD_OPACITY_DEFAULT, "Global Default", cur.is_none());
+        append_checked(
+            op_sub,
+            CMD_OPACITY_20,
+            "20% (Ultra Glass)",
+            cur.is_some_and(|v| (v - 0.20).abs() < 0.08),
+        );
+        append_checked(
+            op_sub,
+            CMD_OPACITY_45,
+            "45% (Frosted)",
+            cur.is_some_and(|v| (v - 0.45).abs() < 0.08),
+        );
+        append_checked(
+            op_sub,
+            CMD_OPACITY_70,
+            "70% (Balanced)",
+            cur.is_some_and(|v| (v - 0.70).abs() < 0.08),
+        );
+        append_checked(
+            op_sub,
+            CMD_OPACITY_90,
+            "90% (Solid)",
+            cur.is_some_and(|v| (v - 0.90).abs() < 0.08),
+        );
+        let lbl = to_wide("Pane Opacity");
+        let _ = AppendMenuW(menu.0, MF_POPUP, op_sub.0 as usize, PCWSTR(lbl.as_ptr()));
+    }
     append_checked(menu.0, CMD_TOGGLE_LOCK, "Lock Position & Size", inner.model.locked);
     append_item(menu.0, CMD_ADD_FILES, "Add File to Pane...");
-    if inner.model.kind == PaneKind::FolderPortal {
+    if active_kind == PaneKind::FolderPortal {
         append_item(menu.0, CMD_OPEN_PORTAL_DIR, "Open Portal Folder in Explorer");
     }
     let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
@@ -1599,31 +1926,31 @@ unsafe fn show_header_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) {
         menu.0,
         CMD_SORT_KIND,
         "Sort: Folders First",
-        inner.model.sort_order == SortOrder::KindThenName,
+        active_sort == SortOrder::KindThenName,
     );
     append_checked(
         menu.0,
         CMD_SORT_NAME,
         "Sort: Name (A-Z)",
-        inner.model.sort_order == SortOrder::NameAsc,
+        active_sort == SortOrder::NameAsc,
     );
     append_checked(
         menu.0,
         CMD_SORT_EXT,
         "Sort: File Format (.ext)",
-        inner.model.sort_order == SortOrder::ByExtension,
+        active_sort == SortOrder::ByExtension,
     );
     append_checked(
         menu.0,
         CMD_SORT_DATE,
         "Sort: Newest Modified",
-        inner.model.sort_order == SortOrder::DateModifiedDesc,
+        active_sort == SortOrder::DateModifiedDesc,
     );
     append_checked(
         menu.0,
         CMD_SORT_MANUAL,
         "Sort: Manual",
-        inner.model.sort_order == SortOrder::Manual,
+        active_sort == SortOrder::Manual,
     );
     let _ = AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null());
 
@@ -1661,6 +1988,59 @@ unsafe fn show_header_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) {
             .borrow_mut()
             .push(PaneAction::ToggleAutoCollect {
                 pane_id: inner.model.id.clone(),
+            }),
+        CMD_ADD_TAB_VIRTUAL => inner.on_action.borrow_mut().push(PaneAction::AddVirtualTab {
+            pane_id: inner.model.id.clone(),
+        }),
+        CMD_ADD_TAB_PORTAL => inner.on_action.borrow_mut().push(PaneAction::AddPortalTab {
+            pane_id: inner.model.id.clone(),
+        }),
+        CMD_CLOSE_ACTIVE_TAB => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::CloseActiveTab {
+                pane_id: inner.model.id.clone(),
+            }),
+        CMD_TOGGLE_AUTOHIDE_TITLE => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::ToggleAutoHideTitlebar {
+                pane_id: inner.model.id.clone(),
+            }),
+        CMD_OPACITY_DEFAULT => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::SetCustomOpacity {
+                pane_id: inner.model.id.clone(),
+                opacity: None,
+            }),
+        CMD_OPACITY_20 => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::SetCustomOpacity {
+                pane_id: inner.model.id.clone(),
+                opacity: Some(0.20),
+            }),
+        CMD_OPACITY_45 => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::SetCustomOpacity {
+                pane_id: inner.model.id.clone(),
+                opacity: Some(0.45),
+            }),
+        CMD_OPACITY_70 => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::SetCustomOpacity {
+                pane_id: inner.model.id.clone(),
+                opacity: Some(0.70),
+            }),
+        CMD_OPACITY_90 => inner
+            .on_action
+            .borrow_mut()
+            .push(PaneAction::SetCustomOpacity {
+                pane_id: inner.model.id.clone(),
+                opacity: Some(0.90),
             }),
         CMD_TOGGLE_ROLLUP => inner.on_action.borrow_mut().push(PaneAction::ToggleRollUp {
             pane_id: inner.model.id.clone(),
@@ -1703,6 +2083,20 @@ unsafe fn show_header_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) {
         CMD_DELETE_PANE => inner.on_action.borrow_mut().push(PaneAction::DeletePane {
             pane_id: inner.model.id.clone(),
         }),
+        c if c >= CMD_MERGE_PANE_TAB_BASE
+            && ((c - CMD_MERGE_PANE_TAB_BASE) as usize) < merge_targets.len() =>
+        {
+            let src_id = merge_targets[(c - CMD_MERGE_PANE_TAB_BASE) as usize]
+                .0
+                .clone();
+            inner
+                .on_action
+                .borrow_mut()
+                .push(PaneAction::MergePaneAsTab {
+                    dst_pane_id: inner.model.id.clone(),
+                    src_pane_id: src_id,
+                });
+        }
         c if c >= CMD_FORMAT_PRESET_BASE
             && c < CMD_FORMAT_PRESET_BASE + FormatPreset::ALL.len() as u32 =>
         {

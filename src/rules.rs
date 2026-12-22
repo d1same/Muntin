@@ -426,33 +426,53 @@ pub fn build_starter_panes(cfg: &AppConfig, work_x: i32, work_y: i32, work_w: i3
     panes
 }
 
-/// Syncs a live Folder Portal from disk. Returns true if the item list changed.
+/// Syncs a live Folder Portal (and any Folder Portal tabs inside it) from disk.
+/// Returns true if any item list changed.
 pub fn refresh_portal_pane(pane: &mut PaneModel) -> bool {
-    if pane.kind != PaneKind::FolderPortal {
-        return false;
+    let mut any_changed = false;
+    if pane.kind == PaneKind::FolderPortal {
+        if let Some(ref portal_path) = pane.portal_path {
+            if is_safe_user_path(portal_path) {
+                let mut fresh = scan_directory_items(Path::new(portal_path), 256);
+                if pane.filter.is_active() {
+                    fresh.retain(|item| pane.filter.matches_item(item));
+                }
+                sort_items(&mut fresh, pane.sort_order);
+                let changed = fresh.len() != pane.items.len()
+                    || fresh
+                        .iter()
+                        .zip(pane.items.iter())
+                        .any(|(a, b)| a.path != b.path || a.display_name != b.display_name);
+                if changed {
+                    pane.items = fresh;
+                    any_changed = true;
+                }
+            }
+        }
     }
-    let Some(ref portal_path) = pane.portal_path else {
-        return false;
-    };
-    if !is_safe_user_path(portal_path) {
-        return false;
+    for tab in &mut pane.extra_tabs {
+        if tab.kind == PaneKind::FolderPortal {
+            if let Some(ref portal_path) = tab.portal_path {
+                if is_safe_user_path(portal_path) {
+                    let mut fresh = scan_directory_items(Path::new(portal_path), 256);
+                    if tab.filter.is_active() {
+                        fresh.retain(|item| tab.filter.matches_item(item));
+                    }
+                    sort_items(&mut fresh, tab.sort_order);
+                    let changed = fresh.len() != tab.items.len()
+                        || fresh
+                            .iter()
+                            .zip(tab.items.iter())
+                            .any(|(a, b)| a.path != b.path || a.display_name != b.display_name);
+                    if changed {
+                        tab.items = fresh;
+                        any_changed = true;
+                    }
+                }
+            }
+        }
     }
-    let mut fresh = scan_directory_items(Path::new(portal_path), 256);
-    if pane.filter.is_active() {
-        fresh.retain(|item| pane.filter.matches_item(item));
-    }
-    sort_items(&mut fresh, pane.sort_order);
-
-    let changed = fresh.len() != pane.items.len()
-        || fresh
-            .iter()
-            .zip(pane.items.iter())
-            .any(|(a, b)| a.path != b.path || a.display_name != b.display_name);
-
-    if changed {
-        pane.items = fresh;
-    }
-    changed
+    any_changed
 }
 
 /// Finds the existing `"New Items"` Pane or creates one in an open slot on the active page.
@@ -528,7 +548,7 @@ pub fn route_candidate_items(
         .panes
         .iter()
         .filter(|p| matches!(p.kind, PaneKind::VirtualGroup | PaneKind::DesktopPin))
-        .flat_map(|p| p.items.iter().map(|i| i.path.to_ascii_lowercase()))
+        .flat_map(|p| p.all_items().map(|i| i.path.to_ascii_lowercase()))
         .collect();
 
     let mut touched = Vec::new();

@@ -10,6 +10,8 @@ pub const DESKTOP_PIN_HEIGHT: i32 = 98;
 pub const MAX_PANE_WIDTH: i32 = 2400;
 pub const MAX_PANE_HEIGHT: i32 = 1600;
 pub const HEADER_HEIGHT_DIP: f32 = 38.0;
+pub const TAB_STRIP_HEIGHT_DIP: f32 = 28.0;
+pub const MAX_TABS_PER_PANE: usize = 8;
 pub const SNAP_GRID_PX: i32 = 12;
 pub const NEW_ITEMS_PANE_TITLE: &str = "New Items";
 pub const RECYCLE_BIN_VIRTUAL_PATH: &str = "shell:RecycleBinFolder";
@@ -509,6 +511,48 @@ impl PaneItem {
     }
 }
 
+/// Secondary tab hosted inside a Tabbed Pane (shares the parent Pane's single HWND & GPU surface).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaneTab {
+    pub id: String,
+    pub title: String,
+    pub kind: PaneKind,
+    #[serde(default)]
+    pub portal_path: Option<String>,
+    #[serde(default)]
+    pub items: Vec<PaneItem>,
+    #[serde(default)]
+    pub sort_order: SortOrder,
+    #[serde(default)]
+    pub filter: PaneFilter,
+}
+
+impl PaneTab {
+    pub fn new_virtual(title: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            title: title.into(),
+            kind: PaneKind::VirtualGroup,
+            portal_path: None,
+            items: Vec::new(),
+            sort_order: SortOrder::KindThenName,
+            filter: PaneFilter::default(),
+        }
+    }
+
+    pub fn new_portal(title: impl Into<String>, portal_path: String) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            title: title.into(),
+            kind: PaneKind::FolderPortal,
+            portal_path: Some(portal_path),
+            items: Vec::new(),
+            sort_order: SortOrder::KindThenName,
+            filter: PaneFilter::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaneModel {
     pub id: String,
@@ -537,6 +581,17 @@ pub struct PaneModel {
     /// Optional per-Pane format/folder/keyword filter & Smart Auto-Collect rule.
     #[serde(default)]
     pub filter: PaneFilter,
+    /// Optional per-Pane glass opacity override (`None` uses global `AppearanceSettings.opacity`).
+    #[serde(default)]
+    pub custom_opacity: Option<f32>,
+    /// When true, header bar hides cleanly until the cursor hovers over the Pane.
+    #[serde(default)]
+    pub auto_hide_titlebar: bool,
+    /// Additional tabs inside this Pane (`active_tab == 0` is the primary Pane; `1..` indexes `extra_tabs`).
+    #[serde(default)]
+    pub extra_tabs: Vec<PaneTab>,
+    #[serde(default)]
+    pub active_tab: usize,
 }
 
 impl PaneModel {
@@ -557,6 +612,10 @@ impl PaneModel {
             accent: AccentTint::Glacier,
             sort_order: SortOrder::KindThenName,
             filter: PaneFilter::default(),
+            custom_opacity: None,
+            auto_hide_titlebar: false,
+            extra_tabs: Vec::new(),
+            active_tab: 0,
         }
     }
 
@@ -584,6 +643,10 @@ impl PaneModel {
             accent: AccentTint::Amber,
             sort_order: SortOrder::KindThenName,
             filter: PaneFilter::default(),
+            custom_opacity: None,
+            auto_hide_titlebar: false,
+            extra_tabs: Vec::new(),
+            active_tab: 0,
         }
     }
 
@@ -604,7 +667,136 @@ impl PaneModel {
             accent: AccentTint::Slate,
             sort_order: SortOrder::Manual,
             filter: PaneFilter::default(),
+            custom_opacity: None,
+            auto_hide_titlebar: false,
+            extra_tabs: Vec::new(),
+            active_tab: 0,
         }
+    }
+
+    #[inline]
+    pub fn has_tabs(&self) -> bool {
+        !self.extra_tabs.is_empty() && self.kind != PaneKind::DesktopPin
+    }
+
+    #[inline]
+    pub fn tab_count(&self) -> usize {
+        if self.kind == PaneKind::DesktopPin {
+            1
+        } else {
+            1 + self.extra_tabs.len()
+        }
+    }
+
+    pub fn tab_title(&self, idx: usize) -> &str {
+        if idx == 0 {
+            &self.title
+        } else {
+            self.extra_tabs
+                .get(idx - 1)
+                .map(|t| t.title.as_str())
+                .unwrap_or(&self.title)
+        }
+    }
+
+    pub fn active_title(&self) -> &str {
+        self.tab_title(self.active_tab)
+    }
+
+    pub fn set_active_title(&mut self, title: String) {
+        if self.active_tab == 0 {
+            self.title = title;
+        } else if let Some(tab) = self.extra_tabs.get_mut(self.active_tab - 1) {
+            tab.title = title;
+        }
+    }
+
+    pub fn active_kind(&self) -> PaneKind {
+        if self.active_tab == 0 {
+            self.kind
+        } else {
+            self.extra_tabs
+                .get(self.active_tab - 1)
+                .map(|t| t.kind)
+                .unwrap_or(self.kind)
+        }
+    }
+
+    pub fn active_portal_path(&self) -> Option<&str> {
+        if self.active_tab == 0 {
+            self.portal_path.as_deref()
+        } else {
+            self.extra_tabs
+                .get(self.active_tab - 1)
+                .and_then(|t| t.portal_path.as_deref())
+        }
+    }
+
+    pub fn active_items(&self) -> &[PaneItem] {
+        if self.active_tab == 0 {
+            &self.items
+        } else {
+            self.extra_tabs
+                .get(self.active_tab - 1)
+                .map(|t| t.items.as_slice())
+                .unwrap_or(&self.items)
+        }
+    }
+
+    pub fn active_items_mut(&mut self) -> &mut Vec<PaneItem> {
+        if self.active_tab == 0 {
+            &mut self.items
+        } else if self.active_tab - 1 < self.extra_tabs.len() {
+            &mut self.extra_tabs[self.active_tab - 1].items
+        } else {
+            &mut self.items
+        }
+    }
+
+    pub fn active_filter(&self) -> &PaneFilter {
+        if self.active_tab == 0 {
+            &self.filter
+        } else {
+            self.extra_tabs
+                .get(self.active_tab - 1)
+                .map(|t| &t.filter)
+                .unwrap_or(&self.filter)
+        }
+    }
+
+    pub fn active_filter_mut(&mut self) -> &mut PaneFilter {
+        if self.active_tab == 0 {
+            &mut self.filter
+        } else if self.active_tab - 1 < self.extra_tabs.len() {
+            &mut self.extra_tabs[self.active_tab - 1].filter
+        } else {
+            &mut self.filter
+        }
+    }
+
+    pub fn active_sort_order(&self) -> SortOrder {
+        if self.active_tab == 0 {
+            self.sort_order
+        } else {
+            self.extra_tabs
+                .get(self.active_tab - 1)
+                .map(|t| t.sort_order)
+                .unwrap_or(self.sort_order)
+        }
+    }
+
+    pub fn set_active_sort_order(&mut self, order: SortOrder) {
+        if self.active_tab == 0 {
+            self.sort_order = order;
+        } else if let Some(tab) = self.extra_tabs.get_mut(self.active_tab - 1) {
+            tab.sort_order = order;
+        }
+    }
+
+    pub fn all_items(&self) -> impl Iterator<Item = &PaneItem> {
+        self.items
+            .iter()
+            .chain(self.extra_tabs.iter().flat_map(|t| t.items.iter()))
     }
 }
 
@@ -653,6 +845,12 @@ pub struct AppearanceSettings {
     pub snap_to_grid: bool,
     #[serde(default = "default_true")]
     pub roll_up_on_hover: bool,
+    /// Chameleon Mode: fade Panes to subtle low opacity when not hovered, brighten smoothly on hover.
+    #[serde(default)]
+    pub chameleon_idle_fade: bool,
+    /// Show the compact floating Desktop Page switcher bar at the bottom edge of the desktop.
+    #[serde(default = "default_true")]
+    pub show_page_bar: bool,
 }
 
 impl Default for AppearanceSettings {
@@ -665,6 +863,8 @@ impl Default for AppearanceSettings {
             smooth_animations: true,
             snap_to_grid: true,
             roll_up_on_hover: true,
+            chameleon_idle_fade: false,
+            show_page_bar: true,
         }
     }
 }

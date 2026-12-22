@@ -4,20 +4,23 @@
 
 use crate::config::{ConfigStore, MAX_ITEMS_PER_PANE, MAX_PANES};
 use crate::desktop::{
-    are_native_desktop_icons_visible, collect_diagnostics, empty_recycle_bin, is_desktop_shell_hwnd,
-    monitor_topology_signature, pick_file_dialog, pick_folder_dialog, primary_work_area,
-    safe_open_item, safe_open_store_updates_url, safe_recycle_items, safe_reveal_in_explorer,
-    safe_show_properties, set_native_desktop_icons_visible, to_wide, trim_working_set,
+    are_native_desktop_icons_visible, collect_diagnostics, copy_paths_to_clipboard,
+    empty_recycle_bin, is_desktop_shell_hwnd, monitor_topology_signature, pick_file_dialog,
+    pick_folder_dialog, pick_open_json_dialog, pick_save_json_dialog, primary_work_area,
+    safe_open_item, safe_open_store_updates_url, safe_recycle_items, safe_rename_file_on_disk,
+    safe_reveal_in_explorer, safe_show_properties, set_native_desktop_icons_visible, to_wide,
+    trim_working_set,
 };
 use crate::error::Result;
 use crate::icon_cache::IconCache;
 use crate::installer::open_windows_startup_settings;
 use crate::model::{
     AccentTint, AppConfig, FormatPreset, LayoutSnapshot, PaneBounds, PaneItem, PaneKind, PaneModel,
-    DESKTOP_PIN_HEIGHT, DESKTOP_PIN_WIDTH, MAX_PANE_HEIGHT, MAX_PANE_WIDTH, MIN_PANE_HEIGHT,
-    MIN_PANE_WIDTH, RECYCLE_BIN_VIRTUAL_PATH,
+    PaneTab, DESKTOP_PIN_HEIGHT, DESKTOP_PIN_WIDTH, HEADER_HEIGHT_DIP, MAX_PANE_HEIGHT,
+    MAX_PANE_WIDTH, MAX_TABS_PER_PANE, MIN_PANE_HEIGHT, MIN_PANE_WIDTH, RECYCLE_BIN_VIRTUAL_PATH,
 };
-use crate::pane_editor::show_pane_editor_dialog;
+use crate::page_bar::PageBarWindow;
+use crate::pane_editor::{show_pane_editor_dialog, show_rename_item_dialog};
 use crate::pane_window::{PaneAction, PaneListRef, PaneWindow, SnapBoundsFn};
 use crate::renderer::GraphicsContext;
 use crate::rules::{
@@ -29,11 +32,12 @@ use crate::rules::{
 use crate::search_overlay::SearchOverlay;
 use crate::settings_window::{SettingsEvent, SettingsWindow};
 use crate::tray::{
-    TrayIcon, TRAY_CMD_CHECK_UPDATES, TRAY_CMD_NEW_PANE, TRAY_CMD_NEW_PORTAL,
-    TRAY_CMD_OPEN_RECYCLE_BIN, TRAY_CMD_PAGE_BASE, TRAY_CMD_PEEK, TRAY_CMD_QUIT,
-    TRAY_CMD_REIMPORT_DESKTOP, TRAY_CMD_REORGANIZE, TRAY_CMD_RESTORE_SNAPSHOT,
-    TRAY_CMD_SAVE_SNAPSHOT, TRAY_CMD_SEARCH, TRAY_CMD_SETTINGS, TRAY_CMD_TIDY_LAYOUT,
-    TRAY_CMD_TOGGLE_HIDE_PANES, TRAY_CMD_TOGGLE_NATIVE_ICONS, WM_TRAY_CALLBACK,
+    TrayIcon, TRAY_CMD_CHECK_UPDATES, TRAY_CMD_EXPORT_BACKUP, TRAY_CMD_IMPORT_BACKUP,
+    TRAY_CMD_NEW_PANE, TRAY_CMD_NEW_PORTAL, TRAY_CMD_OPEN_RECYCLE_BIN, TRAY_CMD_PAGE_BASE,
+    TRAY_CMD_PEEK, TRAY_CMD_QUIT, TRAY_CMD_REIMPORT_DESKTOP, TRAY_CMD_REORGANIZE,
+    TRAY_CMD_RESTORE_SNAPSHOT, TRAY_CMD_SAVE_SNAPSHOT, TRAY_CMD_SEARCH, TRAY_CMD_SETTINGS,
+    TRAY_CMD_TIDY_LAYOUT, TRAY_CMD_TOGGLE_HIDE_PANES, TRAY_CMD_TOGGLE_NATIVE_ICONS,
+    WM_TRAY_CALLBACK,
 };
 use crate::updater::{
     check_for_updates, is_store_managed_updates, UpdateCheckOutcome, UpdateInfo,
@@ -122,7 +126,9 @@ struct AppState {
     pane_actions: Rc<RefCell<Vec<PaneAction>>>,
     pane_list: PaneListRef,
     settings_events: Rc<RefCell<Vec<SettingsEvent>>>,
+    page_bar_events: Rc<RefCell<Vec<usize>>>,
     panes: HashMap<String, PaneWindow>,
+    page_bar: PageBarWindow,
     tray: Option<TrayIcon>,
     search: SearchOverlay,
     settings: SettingsWindow,
@@ -153,7 +159,9 @@ impl MuntinApp {
             let _ = store.save(&cfg);
         } else {
             for pane in &mut cfg.panes {
-                if pane.kind == PaneKind::FolderPortal {
+                if pane.kind == PaneKind::FolderPortal
+                    || pane.extra_tabs.iter().any(|t| t.kind == PaneKind::FolderPortal)
+                {
                     refresh_portal_pane(pane);
                 }
             }
@@ -168,6 +176,7 @@ impl MuntinApp {
         let pane_actions = Rc::new(RefCell::new(Vec::new()));
         let pane_list: PaneListRef = Rc::new(RefCell::new(Vec::new()));
         let settings_events = Rc::new(RefCell::new(Vec::new()));
+        let page_bar_events = Rc::new(RefCell::new(Vec::new()));
 
         let cls = to_wide(CONTROLLER_CLASS);
         let title = to_wide("Muntin Controller");
@@ -199,6 +208,7 @@ impl MuntinApp {
         };
         let search = SearchOverlay::create(Rc::clone(&gfx), &cfg)?;
         let settings = SettingsWindow::create(Rc::clone(&gfx), &cfg, Rc::clone(&settings_events))?;
+        let page_bar = PageBarWindow::create(Rc::clone(&gfx), &cfg, Rc::clone(&page_bar_events))?;
 
         let (watch_tx, watch_rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
@@ -213,7 +223,9 @@ impl MuntinApp {
             pane_actions,
             pane_list,
             settings_events,
+            page_bar_events,
             panes: HashMap::new(),
+            page_bar,
             tray,
             search,
             settings,
@@ -288,6 +300,7 @@ impl MuntinApp {
                     win.set_visible(false);
                     win.set_visible(true);
                 }
+                st.page_bar.sync(&st.cfg, false);
                 st.settings.refresh(&st.cfg, st.icon_cache.borrow().len());
                 pump_messages_briefly();
             }
@@ -520,6 +533,19 @@ unsafe fn rebuild_watchers(st: &mut AppState) {
                 );
             }
         }
+        for tab in &pane.extra_tabs {
+            if tab.kind == PaneKind::FolderPortal {
+                if let Some(ref path) = tab.portal_path {
+                    st.watchers.watch(
+                        Path::new(path).to_path_buf(),
+                        WatchEvent::PortalChanged {
+                            pane_id: pane.id.clone(),
+                        },
+                        notify_tx.clone(),
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -584,6 +610,7 @@ unsafe fn sync_pane_visibility(st: &mut AppState) {
             }
         }
     }
+    st.page_bar.sync(&st.cfg, st.peek_active);
     if st.cfg.panes_hidden {
         trim_working_set();
     }
@@ -788,13 +815,13 @@ unsafe fn edit_pane_rules_for_id(st: &mut AppState, pane_id: &str) {
     };
     let mut run_smart_reorg = false;
     if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
-        pane.title = edited.title;
-        pane.filter = edited.filter;
-        if pane.kind == PaneKind::FolderPortal {
+        pane.set_active_title(edited.title);
+        *pane.active_filter_mut() = edited.filter;
+        if pane.active_kind() == PaneKind::FolderPortal {
             refresh_portal_pane(pane);
-        } else if pane.kind == PaneKind::VirtualGroup
-            && pane.filter.auto_collect_desktop
-            && pane.filter.is_active()
+        } else if pane.active_kind() == PaneKind::VirtualGroup
+            && pane.active_filter().auto_collect_desktop
+            && pane.active_filter().is_active()
         {
             run_smart_reorg = true;
         }
@@ -868,13 +895,14 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
             PaneAction::TogglePinItem { pane_id, path } => {
                 if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
                     if let Some(item) = pane
-                        .items
+                        .active_items_mut()
                         .iter_mut()
                         .find(|i| i.path.eq_ignore_ascii_case(&path))
                     {
                         item.pinned = !item.pinned;
                     }
-                    sort_items(&mut pane.items, pane.sort_order);
+                    let order = pane.active_sort_order();
+                    sort_items(pane.active_items_mut(), order);
                     if let Some(win) = st.panes.get(&pane_id) {
                         win.sync_model(pane, &st.cfg.appearance);
                     }
@@ -892,16 +920,16 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
                     .iter()
                     .find(|p| p.id == pane_id)
                     .and_then(|p| {
-                        p.items
+                        p.active_items()
                             .iter()
                             .find(|i| i.path.eq_ignore_ascii_case(&path))
                             .cloned()
                     });
                 if let Some(item) = picked_item {
                     if let Some(src_pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
-                        if src_pane.kind == PaneKind::VirtualGroup {
+                        if src_pane.active_kind() == PaneKind::VirtualGroup {
                             src_pane
-                                .items
+                                .active_items_mut()
                                 .retain(|i| !i.path.eq_ignore_ascii_case(&path));
                             if let Some(win) = st.panes.get(&pane_id) {
                                 win.sync_model(src_pane, &st.cfg.appearance);
@@ -970,42 +998,44 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
             PaneAction::RecycleItems { pane_id, paths } => {
                 if let Ok(true) = safe_recycle_items(st.controller_hwnd, &paths) {
                     if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
-                        match pane.kind {
-                            PaneKind::FolderPortal => {
-                                refresh_portal_pane(pane);
-                                if let Some(win) = st.panes.get(&pane_id) {
-                                    win.sync_model(pane, &st.cfg.appearance);
-                                }
+                        if pane.kind == PaneKind::DesktopPin {
+                            let gone = pane
+                                .items
+                                .first()
+                                .map(|i| !i.is_recycle_bin() && !Path::new(&i.path).exists())
+                                .unwrap_or(true);
+                            if gone {
+                                st.panes.remove(&pane_id);
+                                st.cfg.panes.retain(|p| p.id != pane_id);
+                                changed = true;
                             }
-                            PaneKind::VirtualGroup => {
+                        } else {
+                            if pane.kind == PaneKind::VirtualGroup {
                                 pane.items.retain(|i| {
                                     i.is_recycle_bin() || Path::new(&i.path).exists()
                                 });
-                                if let Some(win) = st.panes.get(&pane_id) {
-                                    win.sync_model(pane, &st.cfg.appearance);
-                                }
-                                changed = true;
                             }
-                            PaneKind::DesktopPin => {
-                                let gone = pane
-                                    .items
-                                    .first()
-                                    .map(|i| !i.is_recycle_bin() && !Path::new(&i.path).exists())
-                                    .unwrap_or(true);
-                                if gone {
-                                    st.panes.remove(&pane_id);
-                                    st.cfg.panes.retain(|p| p.id != pane_id);
-                                    changed = true;
+                            for tab in &mut pane.extra_tabs {
+                                if tab.kind == PaneKind::VirtualGroup {
+                                    tab.items.retain(|i| {
+                                        i.is_recycle_bin() || Path::new(&i.path).exists()
+                                    });
                                 }
                             }
+                            refresh_portal_pane(pane);
+                            if let Some(win) = st.panes.get(&pane_id) {
+                                win.sync_model(pane, &st.cfg.appearance);
+                            }
+                            changed = true;
                         }
                     }
                 }
             }
             PaneAction::RemoveItem { pane_id, path } => {
                 if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
-                    if pane.kind == PaneKind::VirtualGroup {
-                        pane.items.retain(|i| !i.path.eq_ignore_ascii_case(&path));
+                    if pane.active_kind() == PaneKind::VirtualGroup {
+                        pane.active_items_mut()
+                            .retain(|i| !i.path.eq_ignore_ascii_case(&path));
                         if let Some(win) = st.panes.get(&pane_id) {
                             win.sync_model(pane, &st.cfg.appearance);
                         }
@@ -1015,8 +1045,8 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
             }
             PaneAction::RemoveItems { pane_id, paths } => {
                 if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
-                    if pane.kind == PaneKind::VirtualGroup {
-                        pane.items.retain(|i| {
+                    if pane.active_kind() == PaneKind::VirtualGroup {
+                        pane.active_items_mut().retain(|i| {
                             !paths.iter().any(|p| p.eq_ignore_ascii_case(&i.path))
                         });
                         if let Some(win) = st.panes.get(&pane_id) {
@@ -1028,35 +1058,37 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
             }
             PaneAction::FilesDropped { pane_id, paths } => {
                 if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
-                    if pane.kind == PaneKind::VirtualGroup {
+                    if pane.active_kind() == PaneKind::VirtualGroup {
+                        let order = pane.active_sort_order();
+                        let items = pane.active_items_mut();
                         for p in paths {
-                            if pane.items.len() >= MAX_ITEMS_PER_PANE {
+                            if items.len() >= MAX_ITEMS_PER_PANE {
                                 break;
                             }
                             if !is_safe_user_path(&p) || has_reparse_ancestor(Path::new(&p)) {
                                 continue;
                             }
-                            if pane.items.iter().any(|i| i.path.eq_ignore_ascii_case(&p)) {
+                            if items.iter().any(|i| i.path.eq_ignore_ascii_case(&p)) {
                                 continue;
                             }
                             let path_obj = Path::new(&p);
                             let display_name = friendly_display_name(path_obj);
                             let is_dir = path_obj.is_dir();
-                            pane.items.push(PaneItem {
+                            items.push(PaneItem {
                                 display_name,
                                 path: p,
                                 is_dir,
                                 pinned: false,
                             });
                         }
-                        sort_items(&mut pane.items, pane.sort_order);
+                        sort_items(items, order);
                         if let Some(win) = st.panes.get(&pane_id) {
                             win.sync_model(pane, &st.cfg.appearance);
                         }
                         changed = true;
-                    } else if let Some(ref portal_dir) = pane.portal_path {
-                        let portal_p = Path::new(portal_dir);
-                        if is_safe_user_path(portal_dir) && !has_reparse_ancestor(portal_p) {
+                    } else if let Some(portal_dir) = pane.active_portal_path().map(str::to_string) {
+                        let portal_p = Path::new(&portal_dir);
+                        if is_safe_user_path(&portal_dir) && !has_reparse_ancestor(portal_p) {
                             for src in paths {
                                 let _ = safe_copy_dropped_file_into_portal(&src, portal_p);
                             }
@@ -1112,8 +1144,8 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
             }
             PaneAction::SetSortOrder { pane_id, order } => {
                 if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
-                    pane.sort_order = order;
-                    sort_items(&mut pane.items, order);
+                    pane.set_active_sort_order(order);
+                    sort_items(pane.active_items_mut(), order);
                     if let Some(win) = st.panes.get(&pane_id) {
                         win.sync_model(pane, &st.cfg.appearance);
                     }
@@ -1130,7 +1162,7 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
             }
             PaneAction::OpenPortalFolder { pane_id } => {
                 if let Some(pane) = st.cfg.panes.iter().find(|p| p.id == pane_id) {
-                    if let Some(ref dir) = pane.portal_path {
+                    if let Some(dir) = pane.active_portal_path() {
                         let _ = safe_open_item(dir);
                     }
                 }
@@ -1140,68 +1172,293 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
                 dst_pane_id,
                 paths,
             } => {
-                if src_pane_id != dst_pane_id {
-                    let moved_items: Vec<PaneItem> = st
-                        .cfg
-                        .panes
-                        .iter()
-                        .find(|p| p.id == src_pane_id)
-                        .map(|p| {
-                            p.items
-                                .iter()
-                                .filter(|i| paths.iter().any(|mp| mp.eq_ignore_ascii_case(&i.path)))
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
+                if move_items_between_panes(st, &src_pane_id, &dst_pane_id, &paths) {
+                    changed = true;
+                }
+            }
+            PaneAction::ItemsDraggedToScreen {
+                src_pane_id,
+                paths,
+                screen_x,
+                screen_y,
+            } => {
+                // Hit-test visible active-page Panes at drop coordinates
+                let target_pane_id = st
+                    .cfg
+                    .panes
+                    .iter()
+                    .rev()
+                    .find(|p| {
+                        p.page == st.cfg.active_page
+                            && p.kind != PaneKind::DesktopPin
+                            && screen_x >= p.x
+                            && screen_x <= p.x + p.width
+                            && screen_y >= p.y
+                            && screen_y
+                                <= p.y
+                                    + if p.rolled_up {
+                                        HEADER_HEIGHT_DIP as i32
+                                    } else {
+                                        p.height
+                                    }
+                    })
+                    .map(|p| p.id.clone());
 
-                    if !moved_items.is_empty() {
-                        if let Some(dst) = st.cfg.panes.iter_mut().find(|p| p.id == dst_pane_id) {
-                            if dst.kind == PaneKind::VirtualGroup {
-                                for item in &moved_items {
-                                    if dst.items.len() >= MAX_ITEMS_PER_PANE {
-                                        break;
-                                    }
-                                    if !dst
-                                        .items
-                                        .iter()
-                                        .any(|i| i.path.eq_ignore_ascii_case(&item.path))
-                                    {
-                                        dst.items.push(item.clone());
-                                    }
-                                }
-                                sort_items(&mut dst.items, dst.sort_order);
-                                if let Some(win) = st.panes.get(&dst_pane_id) {
-                                    win.sync_model(dst, &st.cfg.appearance);
-                                }
-                                changed = true;
-                            }
+                match target_pane_id {
+                    Some(dst_id) if dst_id == src_pane_id => {
+                        // Dropped back inside the same Pane: keep as-is
+                    }
+                    Some(dst_id) => {
+                        if move_items_between_panes(st, &src_pane_id, &dst_id, &paths) {
+                            changed = true;
                         }
-                        if changed {
-                            if let Some(src) =
-                                st.cfg.panes.iter_mut().find(|p| p.id == src_pane_id)
-                            {
-                                if src.kind == PaneKind::VirtualGroup {
-                                    src.items.retain(|i| {
-                                        !paths.iter().any(|mp| mp.eq_ignore_ascii_case(&i.path))
-                                    });
-                                    if let Some(win) = st.panes.get(&src_pane_id) {
-                                        win.sync_model(src, &st.cfg.appearance);
+                    }
+                    None => {
+                        // Dropped onto bare desktop wallpaper -> spawn frameless Desktop Pin(s) at cursor!
+                        let dragged_items: Vec<PaneItem> = st
+                            .cfg
+                            .panes
+                            .iter()
+                            .find(|p| p.id == src_pane_id)
+                            .map(|p| {
+                                p.active_items()
+                                    .iter()
+                                    .filter(|i| {
+                                        paths.iter().any(|mp| mp.eq_ignore_ascii_case(&i.path))
+                                    })
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        if !dragged_items.is_empty() {
+                            let mut spawned_ids = Vec::new();
+                            let (wx, wy, ww, wh) = primary_work_area();
+                            for (idx, item) in dragged_items.into_iter().enumerate() {
+                                if st.cfg.panes.len() >= MAX_PANES {
+                                    break;
+                                }
+                                let already = st.cfg.panes.iter().any(|p| {
+                                    p.kind == PaneKind::DesktopPin
+                                        && p.items
+                                            .iter()
+                                            .any(|i| i.path.eq_ignore_ascii_case(&item.path))
+                                });
+                                if already {
+                                    continue;
+                                }
+                                let px = (screen_x - DESKTOP_PIN_WIDTH / 2 + idx as i32 * 22)
+                                    .clamp(wx + 8, (wx + ww - DESKTOP_PIN_WIDTH - 8).max(wx + 8));
+                                let py = (screen_y - DESKTOP_PIN_HEIGHT / 2 + idx as i32 * 22)
+                                    .clamp(wy + 8, (wy + wh - DESKTOP_PIN_HEIGHT - 8).max(wy + 8));
+                                let mut pin = PaneModel::new_desktop_pin(item, px, py);
+                                pin.page = st.cfg.active_page;
+                                spawned_ids.push(pin.id.clone());
+                                st.cfg.panes.push(pin);
+                            }
+                            if !spawned_ids.is_empty() {
+                                if let Some(src) =
+                                    st.cfg.panes.iter_mut().find(|p| p.id == src_pane_id)
+                                {
+                                    if src.active_kind() == PaneKind::VirtualGroup {
+                                        src.active_items_mut().retain(|i| {
+                                            !paths.iter().any(|mp| mp.eq_ignore_ascii_case(&i.path))
+                                        });
+                                        if let Some(win) = st.panes.get(&src_pane_id) {
+                                            win.sync_model(src, &st.cfg.appearance);
+                                        }
                                     }
                                 }
+                                sync_or_spawn_panes(st, &spawned_ids);
+                                changed = true;
                             }
                         }
                     }
                 }
             }
+            PaneAction::CopyItems { paths } => {
+                let _ = copy_paths_to_clipboard(st.controller_hwnd, &paths);
+            }
+            PaneAction::RenameFileOnDisk { path } => {
+                let cur_name = Path::new(&path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                if !cur_name.is_empty() {
+                    if let Some(new_name) = show_rename_item_dialog(st.controller_hwnd, &cur_name) {
+                        if let Ok(new_path) = safe_rename_file_on_disk(&path, &new_name) {
+                            let new_display = friendly_display_name(Path::new(&new_path));
+                            for pane in &mut st.cfg.panes {
+                                for it in &mut pane.items {
+                                    if it.path.eq_ignore_ascii_case(&path) {
+                                        it.path = new_path.clone();
+                                        it.display_name = new_display.clone();
+                                    }
+                                }
+                                for tab in &mut pane.extra_tabs {
+                                    for it in &mut tab.items {
+                                        if it.path.eq_ignore_ascii_case(&path) {
+                                            it.path = new_path.clone();
+                                            it.display_name = new_display.clone();
+                                        }
+                                    }
+                                }
+                                refresh_portal_pane(pane);
+                            }
+                            resync_all_panes(st);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            PaneAction::SelectTab { pane_id, tab_idx } => {
+                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                    pane.active_tab = tab_idx.min(pane.tab_count().saturating_sub(1));
+                    if let Some(win) = st.panes.get(&pane_id) {
+                        win.sync_model(pane, &st.cfg.appearance);
+                    }
+                    changed = true;
+                }
+            }
+            PaneAction::AddVirtualTab { pane_id } => {
+                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                    if pane.tab_count() < MAX_TABS_PER_PANE {
+                        let tab_num = pane.tab_count() + 1;
+                        pane.extra_tabs
+                            .push(PaneTab::new_virtual(format!("Tab {tab_num}")));
+                        pane.active_tab = pane.tab_count() - 1;
+                        if let Some(win) = st.panes.get(&pane_id) {
+                            win.sync_model(pane, &st.cfg.appearance);
+                        }
+                        changed = true;
+                    }
+                }
+            }
+            PaneAction::AddPortalTab { pane_id } => {
+                if let Some(folder) =
+                    pick_folder_dialog(st.controller_hwnd, "Choose a folder for this Pane Tab")
+                {
+                    let mut added = false;
+                    if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                        if pane.tab_count() < MAX_TABS_PER_PANE {
+                            let title = friendly_display_name(Path::new(&folder));
+                            let mut tab = PaneTab::new_portal(title, folder.clone());
+                            tab.items = scan_directory_items(Path::new(&folder), 256);
+                            pane.extra_tabs.push(tab);
+                            pane.active_tab = pane.tab_count() - 1;
+                            if let Some(win) = st.panes.get(&pane_id) {
+                                win.sync_model(pane, &st.cfg.appearance);
+                            }
+                            added = true;
+                            changed = true;
+                        }
+                    }
+                    if added {
+                        rebuild_watchers(st);
+                    }
+                }
+            }
+            PaneAction::MergePaneAsTab {
+                dst_pane_id,
+                src_pane_id,
+            } => {
+                if dst_pane_id != src_pane_id {
+                    let src_opt = st
+                        .cfg
+                        .panes
+                        .iter()
+                        .position(|p| p.id == src_pane_id && p.kind != PaneKind::DesktopPin)
+                        .map(|idx| st.cfg.panes.remove(idx));
+                    if let Some(src) = src_opt {
+                        st.panes.remove(&src_pane_id);
+                        let mut merged = false;
+                        if let Some(dst) = st.cfg.panes.iter_mut().find(|p| p.id == dst_pane_id) {
+                            if dst.tab_count() < MAX_TABS_PER_PANE {
+                                dst.extra_tabs.push(PaneTab {
+                                    id: Uuid::new_v4().to_string(),
+                                    title: src.title,
+                                    kind: src.kind,
+                                    portal_path: src.portal_path,
+                                    items: src.items,
+                                    filter: src.filter,
+                                    sort_order: src.sort_order,
+                                });
+                                for extra in src.extra_tabs {
+                                    if dst.tab_count() < MAX_TABS_PER_PANE {
+                                        dst.extra_tabs.push(extra);
+                                    }
+                                }
+                                dst.active_tab = dst.tab_count() - 1;
+                                if let Some(win) = st.panes.get(&dst_pane_id) {
+                                    win.sync_model(dst, &st.cfg.appearance);
+                                }
+                                merged = true;
+                                changed = true;
+                            }
+                        }
+                        if merged {
+                            rebuild_watchers(st);
+                        }
+                    }
+                }
+            }
+            PaneAction::CloseActiveTab { pane_id } => {
+                let mut closed = false;
+                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                    if pane.has_tabs() {
+                        if pane.active_tab == 0 {
+                            let promoted = pane.extra_tabs.remove(0);
+                            pane.title = promoted.title;
+                            pane.kind = promoted.kind;
+                            pane.portal_path = promoted.portal_path;
+                            pane.items = promoted.items;
+                            pane.filter = promoted.filter;
+                            pane.sort_order = promoted.sort_order;
+                            pane.active_tab = 0;
+                        } else {
+                            let idx = (pane.active_tab - 1).min(pane.extra_tabs.len() - 1);
+                            pane.extra_tabs.remove(idx);
+                            pane.active_tab = pane.active_tab.min(pane.tab_count() - 1);
+                        }
+                        if let Some(win) = st.panes.get(&pane_id) {
+                            win.sync_model(pane, &st.cfg.appearance);
+                        }
+                        closed = true;
+                        changed = true;
+                    }
+                }
+                if closed {
+                    rebuild_watchers(st);
+                }
+            }
+            PaneAction::SetCustomOpacity { pane_id, opacity } => {
+                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                    pane.custom_opacity = opacity.map(|v| v.clamp(0.15, 0.95));
+                    if let Some(win) = st.panes.get(&pane_id) {
+                        win.sync_model(pane, &st.cfg.appearance);
+                    }
+                    changed = true;
+                }
+            }
+            PaneAction::ToggleAutoHideTitlebar { pane_id } => {
+                if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
+                    pane.auto_hide_titlebar = !pane.auto_hide_titlebar;
+                    if let Some(win) = st.panes.get(&pane_id) {
+                        win.sync_model(pane, &st.cfg.appearance);
+                    }
+                    changed = true;
+                }
+            }
             PaneAction::ApplyFormatPreset { pane_id, preset } => {
                 let mut run_smart_reorg = false;
                 if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
-                    let is_virtual = pane.kind == PaneKind::VirtualGroup;
-                    pane.filter = preset.to_filter(is_virtual && preset != FormatPreset::All);
-                    if pane.kind == PaneKind::FolderPortal {
+                    let is_virtual = pane.active_kind() == PaneKind::VirtualGroup;
+                    *pane.active_filter_mut() =
+                        preset.to_filter(is_virtual && preset != FormatPreset::All);
+                    if pane.active_kind() == PaneKind::FolderPortal {
                         refresh_portal_pane(pane);
-                    } else if is_virtual && pane.filter.auto_collect_desktop {
+                    } else if is_virtual && pane.active_filter().auto_collect_desktop {
                         run_smart_reorg = true;
                     }
                     if let Some(win) = st.panes.get(&pane_id) {
@@ -1218,10 +1475,10 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
             PaneAction::ToggleAutoCollect { pane_id } => {
                 let mut run_smart_reorg = false;
                 if let Some(pane) = st.cfg.panes.iter_mut().find(|p| p.id == pane_id) {
-                    if pane.kind == PaneKind::VirtualGroup {
-                        pane.filter.auto_collect_desktop = !pane.filter.auto_collect_desktop;
-                        run_smart_reorg =
-                            pane.filter.auto_collect_desktop && pane.filter.is_active();
+                    if pane.active_kind() == PaneKind::VirtualGroup {
+                        let f = pane.active_filter_mut();
+                        f.auto_collect_desktop = !f.auto_collect_desktop;
+                        run_smart_reorg = f.auto_collect_desktop && f.is_active();
                         if let Some(win) = st.panes.get(&pane_id) {
                             win.sync_model(pane, &st.cfg.appearance);
                         }
@@ -1242,6 +1499,16 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
                 st.cfg.panes.retain(|p| p.id != pane_id);
                 changed = true;
             }
+        }
+    }
+
+    let page_picks: Vec<usize> = st.page_bar_events.borrow_mut().drain(..).collect();
+    if let Some(&target_page) = page_picks.last() {
+        if target_page < st.cfg.pages.len() && target_page != st.cfg.active_page {
+            st.cfg.active_page = target_page;
+            st.cfg.panes_hidden = false;
+            sync_pane_visibility(st);
+            changed = true;
         }
     }
 
@@ -1283,6 +1550,16 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
                 resync_all_panes(st);
                 changed = true;
             }
+            SettingsEvent::ToggleChameleon => {
+                st.cfg.appearance.chameleon_idle_fade = !st.cfg.appearance.chameleon_idle_fade;
+                resync_all_panes(st);
+                changed = true;
+            }
+            SettingsEvent::TogglePageBar => {
+                st.cfg.appearance.show_page_bar = !st.cfg.appearance.show_page_bar;
+                st.page_bar.sync(&st.cfg, st.peek_active);
+                changed = true;
+            }
             SettingsEvent::ToggleHideNativeIcons => {
                 st.cfg.behavior.hide_native_desktop_icons =
                     !st.cfg.behavior.hide_native_desktop_icons;
@@ -1320,6 +1597,8 @@ unsafe fn drain_pending_actions(st: &mut AppState) {
                 changed = true;
             }
             SettingsEvent::SaveSnapshot => save_snapshot(st, "Manual Snapshot".to_string()),
+            SettingsEvent::ExportBackup => export_layout_backup_dialog(st),
+            SettingsEvent::ImportBackup => import_layout_backup_dialog(st),
             SettingsEvent::CheckUpdates => trigger_update_check(st),
             SettingsEvent::OpenUpdateRelease => open_pending_update_release(st),
         }
@@ -1336,6 +1615,108 @@ unsafe fn resync_all_panes(st: &AppState) {
             win.sync_model(pane, &st.cfg.appearance);
         }
     }
+    st.page_bar.sync(&st.cfg, st.peek_active);
+}
+
+unsafe fn move_items_between_panes(
+    st: &mut AppState,
+    src_pane_id: &str,
+    dst_pane_id: &str,
+    paths: &[String],
+) -> bool {
+    if src_pane_id == dst_pane_id || paths.is_empty() {
+        return false;
+    }
+    let moved_items: Vec<PaneItem> = st
+        .cfg
+        .panes
+        .iter()
+        .find(|p| p.id == src_pane_id)
+        .map(|p| {
+            p.active_items()
+                .iter()
+                .filter(|i| paths.iter().any(|mp| mp.eq_ignore_ascii_case(&i.path)))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if moved_items.is_empty() {
+        return false;
+    }
+
+    let mut moved_ok = false;
+    if let Some(dst) = st.cfg.panes.iter_mut().find(|p| p.id == dst_pane_id) {
+        if dst.active_kind() == PaneKind::VirtualGroup {
+            let order = dst.active_sort_order();
+            let items = dst.active_items_mut();
+            for item in &moved_items {
+                if items.len() >= MAX_ITEMS_PER_PANE {
+                    break;
+                }
+                if !items.iter().any(|i| i.path.eq_ignore_ascii_case(&item.path)) {
+                    items.push(item.clone());
+                }
+            }
+            sort_items(items, order);
+            if let Some(win) = st.panes.get(dst_pane_id) {
+                win.sync_model(dst, &st.cfg.appearance);
+            }
+            moved_ok = true;
+        } else if let Some(portal_dir) = dst.active_portal_path().map(str::to_string) {
+            let portal_p = Path::new(&portal_dir);
+            if is_safe_user_path(&portal_dir) && !has_reparse_ancestor(portal_p) {
+                for item in &moved_items {
+                    let _ = safe_copy_dropped_file_into_portal(&item.path, portal_p);
+                }
+                refresh_portal_pane(dst);
+                if let Some(win) = st.panes.get(dst_pane_id) {
+                    win.sync_model(dst, &st.cfg.appearance);
+                }
+                moved_ok = true;
+            }
+        }
+    }
+
+    if moved_ok {
+        if let Some(src) = st.cfg.panes.iter_mut().find(|p| p.id == src_pane_id) {
+            if src.active_kind() == PaneKind::VirtualGroup {
+                src.active_items_mut()
+                    .retain(|i| !paths.iter().any(|mp| mp.eq_ignore_ascii_case(&i.path)));
+                if let Some(win) = st.panes.get(src_pane_id) {
+                    win.sync_model(src, &st.cfg.appearance);
+                }
+            }
+        }
+    }
+    moved_ok
+}
+
+unsafe fn export_layout_backup_dialog(st: &mut AppState) {
+    if let Some(dst) = pick_save_json_dialog(st.controller_hwnd, "muntin-layout-backup.json") {
+        let _ = ConfigStore::export_backup(&st.cfg, Path::new(&dst));
+    }
+}
+
+unsafe fn import_layout_backup_dialog(st: &mut AppState) {
+    let Some(src) = pick_open_json_dialog(st.controller_hwnd) else {
+        return;
+    };
+    let Ok(mut imported) = ConfigStore::import_backup(Path::new(&src)) else {
+        return;
+    };
+    for pane in &mut imported.panes {
+        if pane.kind == PaneKind::FolderPortal
+            || pane.extra_tabs.iter().any(|t| t.kind == PaneKind::FolderPortal)
+        {
+            refresh_portal_pane(pane);
+        }
+    }
+    st.cfg = imported;
+    rebuild_all_panes(st);
+    rebuild_watchers(st);
+    sync_mouse_hook(st);
+    st.page_bar.sync(&st.cfg, st.peek_active);
+    save_config_now(st);
 }
 
 /// Syncs modified Panes and immediately spawns live `PaneWindow`s for newly auto-created ones
@@ -1400,6 +1781,8 @@ unsafe fn handle_tray_command(st: &mut AppState, cmd: u32) {
         }
         TRAY_CMD_SAVE_SNAPSHOT => save_snapshot(st, "Manual Snapshot".to_string()),
         TRAY_CMD_RESTORE_SNAPSHOT => restore_snapshot_by_sig_or_latest(st, None),
+        TRAY_CMD_EXPORT_BACKUP => export_layout_backup_dialog(st),
+        TRAY_CMD_IMPORT_BACKUP => import_layout_backup_dialog(st),
         TRAY_CMD_REIMPORT_DESKTOP => {
             let touched = route_new_desktop_items(&mut st.cfg, primary_work_area());
             sync_or_spawn_panes(st, &touched);
@@ -1581,6 +1964,8 @@ unsafe extern "system" fn controller_wnd_proc(
                 for win in st.panes.values() {
                     win.ensure_desktop_zorder();
                 }
+                st.page_bar.sync(&st.cfg, st.peek_active);
+                st.page_bar.ensure_desktop_zorder();
             }
             LRESULT(0)
         }
