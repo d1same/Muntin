@@ -14,7 +14,8 @@ use crate::model::{
     MIN_PANE_HEIGHT, MIN_PANE_WIDTH, NEW_ITEMS_PANE_TITLE, RECYCLE_BIN_VIRTUAL_PATH,
 };
 use crate::renderer::{
-    GraphicsContext, HeaderButton, PaneLayoutMetrics, PaneRenderState, PaneRenderer,
+    rect_f, rects_intersect, GraphicsContext, HeaderButton, PaneLayoutMetrics, PaneRenderState,
+    PaneRenderer,
 };
 use crate::rules::is_safe_user_path;
 use crate::theme::{apply_desktop_pin_dwm_chrome, apply_pane_dwm_chrome, resolve_palette};
@@ -26,12 +27,13 @@ use std::sync::Once;
 use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL,
-    VK_DELETE, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_CONTROL, VK_DELETE, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -42,7 +44,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW,
     MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MINMAXINFO, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
-    WINDOWPOS, WM_CHAR, WM_CONTEXTMENU, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WINDOWPOS, WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_DESTROY, WM_DROPFILES, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE,
     WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
     WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING, WNDCLASSEXW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
@@ -142,6 +145,10 @@ struct PaneWindowInner {
     hovered_item: Option<usize>,
     selected_paths: HashSet<String>,
     selection_anchor: Option<usize>,
+    marquee_origin: Option<(f32, f32)>,
+    marquee_current: Option<(f32, f32)>,
+    marquee_active: bool,
+    marquee_base_selection: HashSet<String>,
     hovered_header_btn: HeaderButton,
     header_hovered: bool,
     mouse_tracking: bool,
@@ -220,6 +227,10 @@ impl PaneWindow {
             hovered_item: None,
             selected_paths: HashSet::new(),
             selection_anchor: None,
+            marquee_origin: None,
+            marquee_current: None,
+            marquee_active: false,
+            marquee_base_selection: HashSet::new(),
             hovered_header_btn: HeaderButton::None,
             header_hovered: false,
             mouse_tracking: false,
@@ -691,13 +702,53 @@ unsafe extern "system" fn pane_wnd_proc(
 
             let mut cr = RECT::default();
             let _ = GetClientRect(hwnd, &mut cr);
-            let count = filtered_indices(inner).len();
+            let indices = filtered_indices(inner);
+            let count = indices.len();
             let metrics = PaneLayoutMetrics::compute(
                 cr.right as f32,
                 cr.bottom as f32,
                 count,
                 &inner.appearance,
             );
+
+            // Explorer-style rubber-band marquee drag-selection inside Pane/Portal body
+            if let Some((ox, oy)) = inner.marquee_origin {
+                let left_down = (wparam.0 & 1) != 0;
+                if !left_down {
+                    inner.marquee_origin = None;
+                    inner.marquee_current = None;
+                    inner.marquee_active = false;
+                    inner.marquee_base_selection.clear();
+                    let _ = ReleaseCapture();
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+                if !inner.marquee_active && ((x - ox).abs() > 5.0 || (y - oy).abs() > 5.0) {
+                    inner.marquee_active = true;
+                }
+                if inner.marquee_active {
+                    let clip_top = if inner.filter_text.is_empty() {
+                        HEADER_HEIGHT_DIP + 2.0
+                    } else {
+                        HEADER_HEIGHT_DIP + 26.0
+                    };
+                    let cx = x.clamp(0.0, (cr.right as f32).max(1.0));
+                    let cy = y.clamp(clip_top, (cr.bottom as f32).max(clip_top + 1.0));
+                    inner.marquee_current = Some((cx, cy));
+                    let sel_rect = normalize_marquee_rect((ox, oy), (cx, cy));
+                    inner.selected_paths = inner.marquee_base_selection.clone();
+                    for (vis_idx, &real_idx) in indices.iter().enumerate() {
+                        let cell = metrics.item_rect(vis_idx, inner.scroll_y);
+                        if rects_intersect(sel_rect, cell) {
+                            if let Some(it) = inner.model.items.get(real_idx) {
+                                inner.selected_paths.insert(it.path.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+            }
 
             let new_header_hovered = y < HEADER_HEIGHT_DIP;
             let new_btn = metrics.hit_test_header_button(x, y);
@@ -782,6 +833,17 @@ unsafe extern "system" fn pane_wnd_proc(
                     if y >= HEADER_HEIGHT_DIP {
                         let ctrl_down = GetKeyState(VK_CONTROL.0 as i32) < 0;
                         let shift_down = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                        // Arm marquee drag-selection (activates once cursor moves > 5px)
+                        inner.marquee_origin = Some((x, y));
+                        inner.marquee_current = Some((x, y));
+                        inner.marquee_active = false;
+                        inner.marquee_base_selection = if ctrl_down {
+                            inner.selected_paths.clone()
+                        } else {
+                            HashSet::new()
+                        };
+                        let _ = SetCapture(hwnd);
+
                         if let Some(vis_idx) =
                             metrics.hit_test_item(x, y, indices.len(), inner.scroll_y)
                         {
@@ -831,6 +893,18 @@ unsafe extern "system" fn pane_wnd_proc(
 
         WM_LBUTTONUP => {
             inner.pin_drag_origin = None;
+            let was_marquee = inner.marquee_active;
+            if inner.marquee_origin.is_some() {
+                inner.marquee_origin = None;
+                inner.marquee_current = None;
+                inner.marquee_active = false;
+                inner.marquee_base_selection.clear();
+                let _ = ReleaseCapture();
+                if was_marquee {
+                    let _ = InvalidateRect(hwnd, None, false);
+                    return LRESULT(0);
+                }
+            }
             // Single click on an item launches cleanly in Peek mode, double-click launches normally
             if inner.peek_active {
                 if inner.model.kind == PaneKind::DesktopPin {
@@ -849,6 +923,17 @@ unsafe extern "system" fn pane_wnd_proc(
                         .borrow_mut()
                         .push(PaneAction::OpenItem { path });
                 }
+            }
+            LRESULT(0)
+        }
+
+        WM_CAPTURECHANGED => {
+            if inner.marquee_origin.is_some() || inner.marquee_active {
+                inner.marquee_origin = None;
+                inner.marquee_current = None;
+                inner.marquee_active = false;
+                inner.marquee_base_selection.clear();
+                let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
         }
@@ -1035,11 +1120,20 @@ unsafe extern "system" fn pane_wnd_proc(
             let _ = BeginPaint(hwnd, &mut ps);
             if !inner.painting {
                 inner.painting = true;
+                let marquee_rect = if inner.marquee_active {
+                    match (inner.marquee_origin, inner.marquee_current) {
+                        (Some(o), Some(c)) => Some(normalize_marquee_rect(o, c)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let state = PaneRenderState {
                     pane: &inner.model,
                     appearance: &inner.appearance,
                     hovered_item: inner.hovered_item,
                     selected_paths: &inner.selected_paths,
+                    marquee_rect,
                     hovered_header_btn: inner.hovered_header_btn,
                     header_hovered: inner.header_hovered,
                     drag_over: inner.drag_over,
@@ -1632,6 +1726,10 @@ unsafe fn show_header_context_menu(hwnd: HWND, inner: &mut PaneWindowInner) {
     }
 }
 
+fn normalize_marquee_rect(a: (f32, f32), b: (f32, f32)) -> D2D_RECT_F {
+    rect_f(a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
+}
+
 unsafe fn append_item(menu: HMENU, id: u32, label: &str) {
     let w = to_wide(label);
     let _ = AppendMenuW(menu, MF_STRING, id as usize, PCWSTR(w.as_ptr()));
@@ -1645,6 +1743,28 @@ unsafe fn append_checked(menu: HMENU, id: u32, label: &str, checked: bool) {
         MF_STRING
     };
     let _ = AppendMenuW(menu, flags, id as usize, PCWSTR(w.as_ptr()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marquee_rect_normalizes_reverse_drag_and_hits_overlapping_cells() {
+        // Dragging bottom-right -> top-left normalizes cleanly
+        let mr = normalize_marquee_rect((210.0, 180.0), (40.0, 60.0));
+        assert_eq!(mr.left, 40.0);
+        assert_eq!(mr.top, 60.0);
+        assert_eq!(mr.right, 210.0);
+        assert_eq!(mr.bottom, 180.0);
+
+        let inside_cell = rect_f(50.0, 70.0, 120.0, 150.0);
+        let partial_cell = rect_f(190.0, 160.0, 260.0, 240.0);
+        let outside_cell = rect_f(220.0, 70.0, 300.0, 150.0);
+        assert!(rects_intersect(mr, inside_cell));
+        assert!(rects_intersect(mr, partial_cell));
+        assert!(!rects_intersect(mr, outside_cell));
+    }
 }
 
 

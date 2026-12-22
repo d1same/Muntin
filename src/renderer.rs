@@ -365,6 +365,7 @@ pub struct PaneRenderState<'a> {
     pub appearance: &'a AppearanceSettings,
     pub hovered_item: Option<usize>,
     pub selected_paths: &'a HashSet<String>,
+    pub marquee_rect: Option<D2D_RECT_F>,
     pub hovered_header_btn: HeaderButton,
     pub header_hovered: bool,
     pub drag_over: bool,
@@ -1075,6 +1076,19 @@ impl PaneRenderer {
                     );
                 }
 
+                // Explorer-style translucent rubber-band marquee selection rectangle
+                if let Some(mr) = state.marquee_rect {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: mr,
+                        radiusX: 3.0,
+                        radiusY: 3.0,
+                    };
+                    brush.SetColor(&rgba(ar, ag, ab, 0.18));
+                    rt.FillRoundedRectangle(&rr, brush);
+                    brush.SetColor(&rgba(ar, ag, ab, 0.85));
+                    rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
+                }
+
                 rt.PopAxisAlignedClip();
             }
 
@@ -1283,4 +1297,9 @@ pub const fn rect_f(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F 
 #[inline]
 pub fn point_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+#[inline]
+pub fn rects_intersect(a: D2D_RECT_F, b: D2D_RECT_F) -> bool {
+    a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top
 }
